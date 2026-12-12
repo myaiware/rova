@@ -42,6 +42,7 @@ public:
 
 private:
     Arena scratch_;
+    char* url_buf_ = nullptr;
     MysqlUrl url_ = {};
     char* sql_ = nullptr;
     uint32_t sql_len_ = 0;

@@ -24,6 +24,14 @@ inline void copy_cstr(char* dst, size_t cap, const char* src) {
     dst[n] = '\0';
 }
 
+// Zeroes a buffer that held a password; the volatile stores cannot be dropped as dead writes.
+inline void wipe(char* p, size_t n) {
+    volatile char* v = p;
+    while (n-- > 0) {
+        *v++ = 0;
+    }
+}
+
 inline bool put_cell(TableStore* store, CellSlice* slot, CellKind kind, const char* p, size_t n) {
     if (kind == CellKind::Null) {
         *slot = make_cell(0, 0, CellKind::Null);
