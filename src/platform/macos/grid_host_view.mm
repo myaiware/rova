@@ -1,0 +1,652 @@
+#import "grid_host_view.hpp"
+
+#import <QuartzCore/QuartzCore.h>
+
+#include "app_state.hpp"
+#include "frame.hpp"
+#include "render/hud.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+using namespace rova;
+
+namespace {
+
+constexpr uint32_t kMaxSamples = 1u << 15;
+constexpr uint64_t kIdleTrimNs = 1'000'000'000ull;
+constexpr CGFloat kHudMarginPt = 8;
+constexpr double kStartupWindowS = 0.5;
+constexpr double kLateGapRefreshes = 1.25;
+constexpr uint64_t kStalledTickNs = 250'000'000ull;
+
+// -1 while the presented handler is pending, 0 when Metal reports the frame as not presented.
+std::atomic<double> g_presented[kMaxSamples];
+float g_cpu_ms[kMaxSamples];
+float g_link_ms[kMaxSamples];
+uint32_t g_frames = 0;
+uint32_t g_link_samples = 0;
+
+struct WindowStats {
+    uint32_t late_gaps = 0;
+    uint32_t missed = 0;
+    uint32_t not_presented = 0;
+    double longest_ms = 0;
+};
+
+// Boundaries sit at k + 0.75 refreshes, clear of the half-refresh steps ProMotion presents on.
+uint32_t missed_refreshes(double gap_ms, double refresh_ms) {
+    if (gap_ms <= refresh_ms * kLateGapRefreshes) {
+        return 0;
+    }
+    double missed = std::floor(gap_ms / refresh_ms - 0.75);
+    return missed < 1 ? 1 : static_cast<uint32_t>(missed);
+}
+
+const char* thermal_name(NSProcessInfoThermalState state) {
+    switch (state) {
+        case NSProcessInfoThermalStateNominal:
+            return "nominal";
+        case NSProcessInfoThermalStateFair:
+            return "fair";
+        case NSProcessInfoThermalStateSerious:
+            return "serious";
+        case NSProcessInfoThermalStateCritical:
+            return "critical";
+    }
+    return "unknown";
+}
+
+int compare_double(const void* a, const void* b) {
+    double x = *static_cast<const double*>(a);
+    double y = *static_cast<const double*>(b);
+    return (x > y) - (x < y);
+}
+
+int compare_float(const void* a, const void* b) {
+    float x = *static_cast<const float*>(a);
+    float y = *static_cast<const float*>(b);
+    return (x > y) - (x < y);
+}
+
+double percentile(const double* sorted, uint32_t n, double p) {
+    if (n == 0) {
+        return 0;
+    }
+    uint32_t i = static_cast<uint32_t>(p * (n - 1) + 0.5);
+    return sorted[i];
+}
+
+CGColorSpaceRef srgb() {
+    static CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return space;
+}
+
+void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
+    layer.device = app().metal.device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.colorspace = srgb();
+    layer.maximumDrawableCount = drawables;
+    layer.displaySyncEnabled = YES;
+    layer.opaque = YES;
+}
+
+}  // namespace
+
+@implementation RovaGridView {
+    CAMetalLayer* _hud;
+    CADisplayLink* _link;
+    NSTimer* _hudTimer;
+    FrameStats _stats;
+    char _hudText[160];
+    uint32_t _hudLen;
+    uint64_t _lastFrameNs;
+    bool _trimmed;
+    bool _autoStarted;
+    bool _autoDone;
+    uint64_t _autoStartNs;
+    uint64_t _autoLastTickNs;
+    uint64_t _autoMaxTickGapNs;
+    uint32_t _autoOccludedTicks;
+    NSProcessInfoThermalState _autoThermal;
+    bool _windowIdPrinted;
+    CGSize _lastDrawableSize;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+    }
+    return self;
+}
+
+- (CALayer*)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {}
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+
+- (CAMetalLayer*)mainLayer { return (CAMetalLayer*)self.layer; }
+
+#pragma mark Lifecycle
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+    [center removeObserver:self];
+    if (!self.window) {
+        [_link invalidate];
+        _link = nil;
+        [_hudTimer invalidate];
+        _hudTimer = nil;
+        return;
+    }
+
+    Options& options = app().options;
+    configure_layer([self mainLayer], options.drawables);
+    if (!_hud) {
+        _hud = [CAMetalLayer layer];
+        configure_layer(_hud, 2);
+        _hud.anchorPoint = CGPointZero;
+        [[self mainLayer] addSublayer:_hud];
+    }
+    [self reloadGeometry];
+
+    for (NSNotificationName name in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
+        [center addObserver:self selector:@selector(windowGeometryChanged:) name:name object:self.window];
+    }
+
+    if (!_link) {
+        _link = [self displayLinkWithTarget:self selector:@selector(tick:)];
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+        [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    if (!_hudTimer) {
+        _hudTimer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(hudTimer:) userInfo:nil repeats:YES];
+        _hudTimer.tolerance = 0.05;
+        [[NSRunLoop mainRunLoop] addTimer:_hudTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)windowGeometryChanged:(NSNotification*)note {
+    [self reloadGeometry];
+}
+
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    if (self.window && _hud) {
+        [self reloadGeometry];
+    }
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    if (self.window && _hud) {
+        [self reloadGeometry];
+    }
+}
+
+- (void)reloadGeometry {
+    NSWindow* window = self.window;
+    if (!window || !_hud) {
+        return;
+    }
+    App& a = app();
+    CGFloat scale = window.backingScaleFactor;
+    if (std::fabs(a.renderer.atlas().scale() - scale) > 0.01) {
+        a.renderer.set_scale(static_cast<float>(scale));
+        a.session.set_char_width_all(a.renderer.atlas().advance_pt());
+    }
+
+    NSSize bounds = self.bounds.size;
+    CAMetalLayer* layer = [self mainLayer];
+    CGSize drawable = CGSizeMake(std::round(bounds.width * scale), std::round(bounds.height * scale));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contentsScale = scale;
+    if (drawable.width != _lastDrawableSize.width || drawable.height != _lastDrawableSize.height) {
+        layer.drawableSize = drawable;
+        _lastDrawableSize = drawable;
+    }
+
+    _hud.contentsScale = scale;
+    bool hud_resized = false;
+    CGSize hud_pixels = CGSizeMake(std::round(kHudWidthPt * scale), std::round(kHudHeightPt * scale));
+    if (_hud.drawableSize.width != hud_pixels.width || _hud.drawableSize.height != hud_pixels.height) {
+        _hud.drawableSize = hud_pixels;
+        hud_resized = true;
+    }
+
+    CGFloat top = MAX(kDefaultTopInsetPt, NSHeight(window.frame) - NSHeight(window.contentLayoutRect));
+    CGFloat left = 12;
+    NSButton* zoom = [window standardWindowButton:NSWindowZoomButton];
+    if (zoom && !zoom.hidden && !(window.styleMask & NSWindowStyleMaskFullScreen)) {
+        left = NSMaxX([zoom convertRect:zoom.bounds toView:nil]) + 12;
+    }
+
+    CGFloat y_top = (top - kHudHeightPt) / 2;
+    CGFloat y = layer.geometryFlipped ? y_top : bounds.height - y_top - kHudHeightPt;
+    _hud.frame = CGRectMake(bounds.width - kHudMarginPt - kHudWidthPt, y, kHudWidthPt, kHudHeightPt);
+    [CATransaction commit];
+
+    GridViewport viewport = {static_cast<float>(bounds.width), static_cast<float>(bounds.height),
+                             static_cast<float>(scale),        static_cast<float>(top),
+                             static_cast<float>(left),         kHudWidthPt + 16};
+    a.session.set_viewport_all(viewport);
+    a.session.active_grid().mark_dirty();
+    [self wake];
+    if (hud_resized) {
+        [self drawHud:YES];
+    }
+}
+
+- (void)wake {
+    if (_link.paused) {
+        _link.paused = NO;
+    }
+}
+
+#pragma mark Frame loop
+
+- (void)tick:(CADisplayLink*)link {
+    @autoreleasepool {
+        App& a = app();
+        Options& options = a.options;
+        Session& session = a.session;
+        uint64_t now = monotonic_ns();
+
+        if (options.print_window_id && !_windowIdPrinted && self.window.isVisible) {
+            _windowIdPrinted = true;
+            printf("window-id %ld\n", static_cast<long>(self.window.windowNumber));
+            fflush(stdout);
+        }
+
+        // Sampled before refresh() so a load that ends in between still gets its final frame drawn.
+        bool busy = session.busy();
+        bool changed = session.refresh();
+        GridView& grid = session.active_grid();
+        if (changed) {
+            grid.mark_dirty();
+        }
+
+        bool autoscrolling = options.autoscroll_seconds > 0 && !_autoDone;
+        if (autoscrolling) {
+            autoscrolling = [self stepAutoscroll:now link:link];
+        }
+
+        if (grid.dirty()) {
+            [self renderMain:now];
+        } else if (!autoscrolling) {
+            if (_lastFrameNs && now - _lastFrameNs > kIdleTrimNs) {
+                [self trimDrawables];
+                if (!busy) {
+                    link.paused = YES;
+                }
+            }
+        }
+    }
+}
+
+- (void)renderMain:(uint64_t)now {
+    App& a = app();
+    id<CAMetalDrawable> drawable = [[self mainLayer] nextDrawable];
+    if (!drawable) {
+        return;
+    }
+    GridFrameInfo info;
+    uint32_t width = static_cast<uint32_t>(drawable.texture.width);
+    uint32_t height = static_cast<uint32_t>(drawable.texture.height);
+    if (!render_grid_frame(a.renderer, a.session, nil, drawable, width, height, false, &info)) {
+        return;
+    }
+    _stats.add_frame(info.cpu_ms);
+    _lastFrameNs = monotonic_ns();
+    _trimmed = false;
+
+    if (_autoStarted && !_autoDone && g_frames < kMaxSamples) {
+        uint32_t index = g_frames++;
+        g_presented[index].store(-1.0, std::memory_order_relaxed);
+        g_cpu_ms[index] = static_cast<float>(info.cpu_ms);
+        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+            g_presented[index].store(presented.presentedTime, std::memory_order_release);
+        }];
+    }
+}
+
+- (void)trimDrawables {
+    if (_trimmed || app().options.no_trim) {
+        return;
+    }
+    _trimmed = true;
+    CAMetalLayer* layer = [self mainLayer];
+    CGSize size = layer.drawableSize;
+    if (size.height < 2) {
+        return;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.drawableSize = CGSizeMake(size.width, size.height - 1);
+    layer.drawableSize = size;
+    [CATransaction commit];
+}
+
+#pragma mark HUD
+
+- (void)hudTimer:(NSTimer*)timer {
+    [self drawHud:NO];
+}
+
+- (void)drawHud:(BOOL)force {
+    if (!_hud || !self.window) {
+        return;
+    }
+    @autoreleasepool {
+        App& a = app();
+        uint64_t now = monotonic_ns();
+        _stats.sample_footprint(now, 400'000'000ull);
+        uint64_t rows = a.session.active_tab().store.row_count();
+        char text[sizeof(_hudText)];
+        uint32_t len = format_hud(text, sizeof(text), rows, _stats.footprint_mb, _stats.frame_ms_ema);
+        if (!force && len == _hudLen && memcmp(text, _hudText, len) == 0) {
+            return;
+        }
+        id<CAMetalDrawable> drawable = [_hud nextDrawable];
+        if (!drawable) {
+            return;
+        }
+        const float viewport[4] = {0, 0, static_cast<float>(drawable.texture.width),
+                                   static_cast<float>(drawable.texture.height)};
+        if (render_hud_frame(a.renderer, StrView{text, len}, nil, drawable, viewport, true, false)) {
+            memcpy(_hudText, text, len);
+            _hudLen = len;
+        }
+    }
+}
+
+#pragma mark Autoscroll
+
+- (BOOL)stepAutoscroll:(uint64_t)now link:(CADisplayLink*)link {
+    App& a = app();
+    Session& session = a.session;
+    NSWindow* window = self.window;
+    bool visible = window.isVisible && (window.occlusionState & NSWindowOcclusionStateVisible);
+    if (!_autoStarted) {
+        if (!visible || !window.screen || session.busy() || session.active_tab().store.row_count() == 0) {
+            return YES;
+        }
+        _autoStarted = true;
+        _autoStartNs = now;
+        _autoThermal = [NSProcessInfo processInfo].thermalState;
+    } else {
+        _autoMaxTickGapNs = std::max(_autoMaxTickGapNs, now - _autoLastTickNs);
+        if (!visible) {
+            _autoOccludedTicks++;
+        }
+    }
+    _autoLastTickNs = now;
+    if (g_link_samples < kMaxSamples) {
+        g_link_ms[g_link_samples++] = static_cast<float>((link.targetTimestamp - link.timestamp) * 1000.0);
+    }
+    GridView& grid = session.active_grid();
+    double t = static_cast<double>(now - _autoStartNs) / 1e9 / a.options.autoscroll_seconds;
+    bool last = t >= 1.0;
+    double eased = last ? 1.0 : 0.5 - 0.5 * std::cos(M_PI * t);
+    grid.scroll_by(0, eased * grid.max_scroll_y() - grid.scroll_y());
+    if (last) {
+        _autoDone = true;
+        [self performSelector:@selector(finishAutoscroll) withObject:nil afterDelay:0.4];
+    }
+    return YES;
+}
+
+// Exit code 0 pass, 1 frames missed or not presented, 2 run invalid.
+- (void)finishAutoscroll {
+    App& a = app();
+    double scrolling_footprint = process_footprint_mb();
+    NSWindow* window = self.window;
+    NSProcessInfo* process = [NSProcessInfo processInfo];
+    _autoThermal = std::max(_autoThermal, process.thermalState);
+
+    qsort(g_link_ms, g_link_samples, sizeof(float), compare_float);
+    double link_ms = g_link_samples ? g_link_ms[g_link_samples / 2] : 0;
+    double screen_fps = window.screen ? static_cast<double>(window.screen.maximumFramesPerSecond) : 0;
+    double refresh = screen_fps > 0 ? 1000.0 / screen_fps : link_ms > 0 ? link_ms : 1000.0 / 60;
+
+    double intervals[kMaxSamples];
+    uint32_t interval_count = 0;
+    uint32_t presented = 0;
+    uint32_t pending = 0;
+    uint32_t span_not_presented = 0;
+    WindowStats startup;
+    WindowStats steady;
+    double first = 0;
+    double previous = 0;
+    for (uint32_t i = 0; i < g_frames; i++) {
+        double t = g_presented[i].load(std::memory_order_acquire);
+        if (t < 0) {
+            pending++;
+            continue;
+        }
+        if (t == 0) {
+            span_not_presented++;
+            continue;
+        }
+        presented++;
+        if (first == 0) {
+            first = t;
+            startup.not_presented += span_not_presented;
+        } else {
+            double gap = (t - previous) * 1000.0;
+            intervals[interval_count++] = gap;
+            WindowStats& w = t - first < kStartupWindowS ? startup : steady;
+            uint32_t missed = missed_refreshes(gap, refresh);
+            w.late_gaps += missed > 0;
+            w.missed += missed;
+            w.not_presented += span_not_presented;
+            w.longest_ms = std::max(w.longest_ms, gap);
+        }
+        span_not_presented = 0;
+        previous = t;
+    }
+    steady.not_presented += span_not_presented;
+    double steady_s = previous - first > kStartupWindowS ? previous - first - kStartupWindowS : 0;
+    qsort(intervals, interval_count, sizeof(double), compare_double);
+
+    double cpu[kMaxSamples];
+    for (uint32_t i = 0; i < g_frames; i++) {
+        cpu[i] = g_cpu_ms[i];
+    }
+    qsort(cpu, g_frames, sizeof(double), compare_double);
+
+    char invalid[160] = "";
+    if (_autoOccludedTicks > 0) {
+        snprintf(invalid, sizeof(invalid), "window occluded for %u ticks", _autoOccludedTicks);
+    } else if (_autoMaxTickGapNs > kStalledTickNs) {
+        snprintf(invalid, sizeof(invalid), "display link stalled %.0f ms", static_cast<double>(_autoMaxTickGapNs) / 1e6);
+    } else if (pending > 0) {
+        snprintf(invalid, sizeof(invalid), "%u presented handlers still pending", pending);
+    } else if (presented < 2) {
+        snprintf(invalid, sizeof(invalid), "fewer than 2 frames presented");
+    }
+    bool valid = invalid[0] == 0;
+    bool pass = startup.missed + steady.missed + startup.not_presented + steady.not_presented == 0;
+
+    CGSize drawable = [self mainLayer].drawableSize;
+    printf("autoscroll %.1f s, %llu rows, drawable %.0fx%.0f px @%.0fx, %lu drawables, screen %.0f Hz, thermal %s, low power %s\n",
+           a.options.autoscroll_seconds, static_cast<unsigned long long>(a.session.active_tab().store.row_count()),
+           drawable.width, drawable.height, window.backingScaleFactor,
+           static_cast<unsigned long>([self mainLayer].maximumDrawableCount), screen_fps, thermal_name(_autoThermal),
+           process.lowPowerModeEnabled ? "on" : "off");
+    printf("refresh-ms %.3f from the screen, display link median %.3f\n", refresh, link_ms);
+    printf("frames rendered %u, presented %u, reported not presented by Metal %u\n", g_frames, presented,
+           startup.not_presented + steady.not_presented);
+    printf("presented-interval-ms p50 %.2f p99 %.2f max %.2f\n", percentile(intervals, interval_count, 0.5),
+           percentile(intervals, interval_count, 0.99), interval_count ? intervals[interval_count - 1] : 0.0);
+    printf("startup first %.1f s: %u late gaps, %u missed refreshes, %u not presented, longest gap %.1f ms\n",
+           kStartupWindowS, startup.late_gaps, startup.missed, startup.not_presented, startup.longest_ms);
+    printf("steady %.1f s: %u late gaps, %u missed refreshes, %u not presented, longest gap %.1f ms\n", steady_s,
+           steady.late_gaps, steady.missed, steady.not_presented, steady.longest_ms);
+    printf("cpu-frame-ms p50 %.3f p99 %.3f max %.3f\n", percentile(cpu, g_frames, 0.5), percentile(cpu, g_frames, 0.99),
+           g_frames ? cpu[g_frames - 1] : 0.0);
+    printf("footprint-scrolling-mb %.1f\n", scrolling_footprint);
+    printf("run-valid %s%s\n", valid ? "yes" : "no, ", invalid);
+    printf("result %s\n", !valid ? "invalid" : pass ? "pass" : "fail");
+    printf("autoscroll-summary valid=%d pass=%d refresh_ms=%.3f link_ms=%.3f frames=%u presented=%u "
+           "startup_late=%u startup_missed=%u startup_not_presented=%u steady_late=%u steady_missed=%u "
+           "steady_not_presented=%u steady_s=%.2f longest_gap_ms=%.1f cpu_p50_ms=%.3f cpu_p99_ms=%.3f "
+           "footprint_scrolling_mb=%.1f\n",
+           valid, pass, refresh, link_ms, g_frames, presented, startup.late_gaps, startup.missed,
+           startup.not_presented, steady.late_gaps, steady.missed, steady.not_presented, steady_s,
+           std::max(startup.longest_ms, steady.longest_ms), percentile(cpu, g_frames, 0.5),
+           percentile(cpu, g_frames, 0.99), scrolling_footprint);
+    fflush(stdout);
+
+    int code = !valid ? 2 : pass ? 0 : 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        printf("footprint-idle-mb %.1f\n", process_footprint_mb());
+        fflush(stdout);
+        exit(code);
+    });
+}
+
+#pragma mark Input
+
+- (void)scrollWheel:(NSEvent*)event {
+    double dx = event.scrollingDeltaX;
+    double dy = event.scrollingDeltaY;
+    if (!event.hasPreciseScrollingDeltas) {
+        dx *= kRowHeightPt * 3;
+        dy *= kRowHeightPt * 3;
+    }
+    app().session.active_grid().scroll_by(-dx, -dy);
+    [self wake];
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    [self.window makeFirstResponder:self];
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    Session& session = app().session;
+    GridView& grid = session.active_grid();
+    int32_t tab = grid.hit_test_tab(static_cast<float>(point.x), static_cast<float>(point.y));
+    if (tab >= 0) {
+        session.select_tab(static_cast<uint32_t>(tab));
+        [self wake];
+        return;
+    }
+    uint64_t row;
+    uint32_t col;
+    if (grid.hit_test_cell(static_cast<float>(point.x), static_cast<float>(point.y), &row, &col)) {
+        grid.set_cursor(row, col);
+        [self wake];
+    }
+}
+
+- (void)keyDown:(NSEvent*)event {
+    if (event.modifierFlags & NSEventModifierFlagCommand) {
+        [super keyDown:event];
+        return;
+    }
+    [[self inputContext] handleEvent:event];
+}
+
+- (void)beginGoToRow {
+    app().session.prompt_open();
+    [self wake];
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    Session& session = app().session;
+    GridView& grid = session.active_grid();
+    if (selector == @selector(moveUp:)) {
+        grid.move_cursor(-1, 0);
+    } else if (selector == @selector(moveDown:)) {
+        grid.move_cursor(1, 0);
+    } else if (selector == @selector(moveLeft:)) {
+        grid.move_cursor(0, -1);
+    } else if (selector == @selector(moveRight:)) {
+        grid.move_cursor(0, 1);
+    } else if (selector == @selector(pageUp:) || selector == @selector(scrollPageUp:)) {
+        grid.page(-1);
+    } else if (selector == @selector(pageDown:) || selector == @selector(scrollPageDown:)) {
+        grid.page(1);
+    } else if (selector == @selector(moveToBeginningOfDocument:) || selector == @selector(scrollToBeginningOfDocument:)) {
+        grid.cursor_to_first_row();
+    } else if (selector == @selector(moveToEndOfDocument:) || selector == @selector(scrollToEndOfDocument:)) {
+        grid.cursor_to_last_row();
+    } else if (selector == @selector(moveToLeftEndOfLine:)) {
+        grid.cursor_to_first_col();
+    } else if (selector == @selector(moveToRightEndOfLine:)) {
+        grid.cursor_to_last_col();
+    } else if (selector == @selector(insertTab:)) {
+        grid.move_cursor(0, 1);
+    } else if (selector == @selector(insertBacktab:)) {
+        grid.move_cursor(0, -1);
+    } else if (selector == @selector(insertNewline:)) {
+        session.prompt_commit();
+    } else if (selector == @selector(cancelOperation:)) {
+        session.prompt_cancel();
+    } else if (selector == @selector(deleteBackward:)) {
+        session.prompt_backspace();
+    } else {
+        return;
+    }
+    grid.mark_dirty();
+    [self wake];
+}
+
+#pragma mark NSTextInputClient
+
+- (void)insertText:(id)string replacementRange:(NSRange)range {
+    NSString* text = [string isKindOfClass:[NSAttributedString class]] ? [string string] : string;
+    const char* utf8 = text.UTF8String;
+    if (!utf8) {
+        return;
+    }
+    Session& session = app().session;
+    for (const char* p = utf8; *p; p++) {
+        if (*p >= '0' && *p <= '9') {
+            session.prompt_digit(*p);
+        }
+    }
+    [self wake];
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {}
+- (void)unmarkText {}
+- (NSRange)selectedRange { return NSMakeRange(NSNotFound, 0); }
+- (NSRange)markedRange { return NSMakeRange(NSNotFound, 0); }
+- (BOOL)hasMarkedText { return NO; }
+
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    return nil;
+}
+
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText {
+    static NSArray<NSAttributedStringKey>* none = @[];
+    return none;
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    return NSMakeRect(0, 0, 0, 0);
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point { return NSNotFound; }
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_link invalidate];
+    [_hudTimer invalidate];
+}
+
+@end
