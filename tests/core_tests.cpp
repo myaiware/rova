@@ -4,6 +4,7 @@
 #include "db/connection_url.hpp"
 #include "db/mysql_source.hpp"
 #include "db/pg_source.hpp"
+#include "db/sql_lexer.hpp"
 #include "db/sqlite_source.hpp"
 
 #include <chrono>
@@ -1008,6 +1009,101 @@ static void test_mysql() {
     store.release();
 }
 
+template <typename Unit>
+static uint32_t split(const Unit* text, SqlDialect dialect, SqlRange* out, uint32_t cap) {
+    uint32_t len = 0;
+    while (text[len]) {
+        len++;
+    }
+    SqlStatements<Unit> statements(text, len, dialect);
+    uint32_t n = 0;
+    uint32_t end = 0;
+    SqlRange range;
+    while (n < cap && statements.next(&range, &end)) {
+        out[n++] = range;
+    }
+    return n;
+}
+
+static bool range_is(const char* text, SqlRange range, const char* want) {
+    return eq(StrView{text + range.begin, range.end - range.begin}, want);
+}
+
+static void test_sql_lexer() {
+    CHECK(sql_is_keyword("select", 6));
+    CHECK(sql_is_keyword("AUTO_INCREMENT", 14));
+    CHECK(!sql_is_keyword("selects", 7));
+    CHECK(!sql_is_keyword("", 0));
+
+    {
+        const char* text = "select foo, 1.5e-3, 0x1F;";
+        SqlLexer<char> lexer(text, static_cast<uint32_t>(strlen(text)), SqlDialect::Postgres);
+        SqlToken t;
+        SqlTokenKind kinds[16];
+        uint32_t n = 0;
+        while (n < 16 && lexer.next(&t)) {
+            if (t.kind != SqlTokenKind::Space) {
+                kinds[n++] = t.kind;
+            }
+        }
+        CHECK(n == 7);
+        CHECK(kinds[0] == SqlTokenKind::Keyword && kinds[1] == SqlTokenKind::Word);
+        CHECK(kinds[2] == SqlTokenKind::Symbol && kinds[3] == SqlTokenKind::Number);
+        CHECK(kinds[5] == SqlTokenKind::Number && kinds[6] == SqlTokenKind::Semicolon);
+    }
+
+    SqlRange r[8];
+    {
+        const char* text = "SELECT 'a;b', $$x;y$$, $fn$ $$; $fn$, \"c;d\", E'\\';' -- e;f\n"
+                           "/* g; /* h; */ i; */ FROM t WHERE a = $1;  SELECT 2";
+        CHECK(split(text, SqlDialect::Postgres, r, 8) == 2);
+        CHECK(range_is(text, r[1], "SELECT 2"));
+        CHECK(text[r[0].end - 1] == '1');
+    }
+    {
+        const char* text = "SELECT 'it\\'s;', \"q;\" # c;\n, `b;` --x\n; -- c;\nSELECT 2;";
+        CHECK(split(text, SqlDialect::Mysql, r, 8) == 2);
+        CHECK(text[r[0].end - 1] == 'x');
+        CHECK(range_is(text, r[1], "SELECT 2"));
+    }
+    {
+        const char* text = "CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE b SET x = CASE WHEN 1 THEN 2 END; "
+                           "DELETE FROM c; END; SELECT [a;b] FROM `c;`;";
+        CHECK(split(text, SqlDialect::Sqlite, r, 8) == 2);
+        CHECK(range_is(text, r[1], "SELECT [a;b] FROM `c;`"));
+        CHECK(text[r[0].end - 1] == 'D');
+    }
+    {
+        const char* text = "CREATE DEFINER=`x`@`%` PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; "
+                           "CASE 1 WHEN 1 THEN SELECT 2; END CASE; WHILE 0 DO SELECT 3; END WHILE; END; BEGIN; COMMIT";
+        CHECK(split(text, SqlDialect::Mysql, r, 8) == 3);
+        CHECK(range_is(text, r[1], "BEGIN"));
+        CHECK(range_is(text, r[2], "COMMIT"));
+    }
+    {
+        const char* text = "SELECT 1;\nSELECT 2; -- two\n\n  SELECT 3\n";
+        uint32_t len = static_cast<uint32_t>(strlen(text));
+        CHECK(range_is(text, sql_statement_at(text, len, 0, SqlDialect::Sqlite), "SELECT 1"));
+        CHECK(range_is(text, sql_statement_at(text, len, 9, SqlDialect::Sqlite), "SELECT 1"));
+        CHECK(range_is(text, sql_statement_at(text, len, 10, SqlDialect::Sqlite), "SELECT 2"));
+        CHECK(range_is(text, sql_statement_at(text, len, 22, SqlDialect::Sqlite), "SELECT 2"));
+        CHECK(range_is(text, sql_statement_at(text, len, 30, SqlDialect::Sqlite), "SELECT 3"));
+        CHECK(range_is(text, sql_statement_at(text, len, len, SqlDialect::Sqlite), "SELECT 3"));
+        const char* lead = "\n\n-- first\nSELECT 1";
+        SqlRange first = sql_statement_at(lead, static_cast<uint32_t>(strlen(lead)), 0, SqlDialect::Postgres);
+        CHECK(range_is(lead, first, "SELECT 1"));
+        SqlRange none = sql_statement_at(" -- only\n/* c */ ;", 18, 3, SqlDialect::Postgres);
+        CHECK(none.begin == 0 && none.end == 0);
+        CHECK(split("", SqlDialect::Postgres, r, 8) == 0);
+    }
+    {
+        const char16_t text[] = u"SELECT 'é;\U0001F600'; SELECT 2";
+        CHECK(split(text, SqlDialect::Postgres, r, 8) == 2);
+        CHECK(r[0].begin == 0 && r[0].end == 13);
+        CHECK(r[1].begin == 15 && r[1].end == 23);
+    }
+}
+
 int main() {
     // A connection that falls back to the client's default socket must never reach a developer's own server.
     setenv("MYSQL_UNIX_PORT", "/nonexistent/rova-core-tests.sock", 1);
@@ -1021,6 +1117,7 @@ int main() {
     test_pg();
     test_mysql_url();
     test_connection_url();
+    test_sql_lexer();
     test_mysql_cancel_during_connect();
     test_mysql();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
