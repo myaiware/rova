@@ -19,6 +19,8 @@ using detail::cstr_view;
 
 namespace {
 constexpr size_t kScratchReserveBytes = size_t(16) << 20;
+constexpr const char* kPqUnavailable =
+    ROVA_HAVE_LIBPQ ? "PostgreSQL support is not available (libpq not found)" : "PostgreSQL support not built";
 }
 
 PgSource::~PgSource() { cancel_and_wait(); }
@@ -622,7 +624,7 @@ void PgSource::cancel_and_wait() {
 bool PgSource::query_async(const char* conninfo, StrView sql, TableStore* dst) {
     error_[0] = '\0';
     if (!ensure_pq()) {
-        copy_cstr(error_, sizeof error_, "PostgreSQL support not built");
+        copy_cstr(error_, sizeof error_, kPqUnavailable);
         return false;
     }
     if (conninfo == nullptr || dst == nullptr || sql.ptr == nullptr || sql.len == 0) {
@@ -714,7 +716,7 @@ void PgSession::close() {
 bool PgSession::run_async(StrView sql, TableStore* dst) {
     error_[0] = '\0';
     if (!ensure_pq()) {
-        copy_cstr(error_, sizeof error_, "PostgreSQL support not built");
+        copy_cstr(error_, sizeof error_, kPqUnavailable);
         return false;
     }
     if (running()) {
