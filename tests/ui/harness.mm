@@ -1319,6 +1319,121 @@ static Step waitActive(NSString* key, NSString* what) {
     };
 }
 
+static NSString* const kTxInsert = @"INSERT INTO people (name, city) VALUES ('Tx', 'Huế')";
+static NSString* const kTxCount = @"SELECT count(*) AS n FROM people WHERE name = 'Tx'";
+
+static uint32_t activeQueryNumber(void) {
+    rova::Session& session = rova::app().session;
+    return session.query_number(session.active());
+}
+
+// Waits about 2 s for the query tab numbered gVars[@"tx tab"] to close.
+static Step waitTabClosed(NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        BOOL gone = YES;
+        for (uint32_t i = rova::kFirstQueryTab; i < rova::kTabCount; i++) {
+            if (session.is_query_tab(i) && session.query_number(i) == [gVars[@"tx tab"] unsignedIntValue]) {
+                gone = NO;
+            }
+        }
+        if (!gone && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(gone, what);
+        return menuAction(@"Query", @"New Query");
+    };
+}
+
+// Answers the close question with the button named by identifier, failing after about 2 s without it.
+static Step answerClose(NSString* button, NSString* what) {
+    return ^BOOL {
+        if (!sheetNamed(@"query.close.alert") && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(sheetNamed(@"query.close.alert") && control(@"query.close.commit") && control(@"query.close.rollback"),
+               what);
+        click(button);
+        return YES;
+    };
+}
+
+static Step countTx(void) {
+    return ^BOOL {
+        setEditorText(kTxCount, NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    };
+}
+
+// A SQLite query tab writes through its own kept handle: an open transaction survives runs, and closing the tab
+// asks whether to commit it.
+static void addTransactions(void) {
+    add(@"begin", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        NSString* status = workspaceStatus();
+        expect([status containsString:@"in transaction"] && !menuEnabled(@"Query", @"Begin Transaction") &&
+                   menuEnabled(@"Query", @"Commit") && menuEnabled(@"Query", @"Rollback"),
+               [@"Begin Transaction opens a transaction: " stringByAppendingString:status]);
+        setEditorText(kTxInsert, NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"insert", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        NSString* status = workspaceStatus();
+        expect([status containsString:@"INSERT \u00B7 1 row affected"] && [status containsString:@"in transaction"] &&
+                   !rova::app().session.shows_grid(),
+               [@"an INSERT reports its row and keeps the transaction: " stringByAppendingString:status]);
+        gVars[@"tx tab"] = @(activeQueryNumber());
+        return menuAction(@"File", @"Close Query");
+    });
+    add(@"roll back", answerClose(@"query.close.rollback", @"closing a tab with an open transaction asks first"));
+    add(@"rolled back", waitTabClosed(@"Roll Back and Close closes the tab"));
+    add(@"rollback editor", waitEditor(@"a new query tab after the rollback"));
+    add(@"count after rollback", countTx());
+    add(@"rollback count", waitQuery(@"n", @"0", 1));
+    add(@"begin again", ^BOOL {
+        return menuAction(@"Query", @"Begin Transaction");
+    });
+    add(@"insert again", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        setEditorText(kTxInsert, NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"close with commit", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        gVars[@"tx tab"] = @(activeQueryNumber());
+        return menuAction(@"File", @"Close Query");
+    });
+    add(@"commit", answerClose(@"query.close.commit", @"the close question offers Commit and Close"));
+    add(@"committed", waitTabClosed(@"Commit and Close commits, then closes the tab"));
+    add(@"commit editor", waitEditor(@"a new query tab after the commit"));
+    add(@"count after commit", countTx());
+    add(@"commit count", waitQuery(@"n", @"1", 1));
+    add(@"clean up", ^BOOL {
+        setEditorText(@"DELETE FROM people WHERE name = 'Tx'", NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"cleaned", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        NSString* status = workspaceStatus();
+        expect([status containsString:@"DELETE \u00B7 1 row affected"] && ![status containsString:@"transaction"],
+               [@"a DELETE outside a transaction commits on its own: " stringByAppendingString:status]);
+        return YES;
+    });
+}
+
 static void addQuery(void) {
     NSString* sqlitePath = @(getenv("ROVA_UI_SQLITE") ?: "");
     NSString* script = @"SELECT name FROM people ORDER BY id;\n\n-- count\nSELECT count(*) AS n FROM people;\n";
@@ -1426,6 +1541,10 @@ static void addQuery(void) {
         rova::Session& session = rova::app().session;
         expect(session.visible_tab_count() == 3 && session.active() == [gVars[@"second"] unsignedIntValue],
                @"closing a query tab shows its neighbour");
+        return menuAction(@"Query", @"Begin Transaction");
+    });
+    addTransactions();
+    add(@"close database", ^BOOL {
         return menuAction(@"File", @"Close Database");
     });
     add(@"query outlives the database tab", ^BOOL {
