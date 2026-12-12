@@ -479,18 +479,30 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     if (open == 0) {
         return NSTerminateNow;
     }
+    uint32_t failed = session.failed_transaction_count();
+    bool can_commit = failed < open;
     NSAlert* alert = [[NSAlert alloc] init];
     alert.messageText = open == 1 ? @"A query tab has an open transaction"
                                   : [NSString stringWithFormat:@"%u query tabs have open transactions", open];
-    alert.informativeText = @"Commit before Rova quits, or roll back.";
-    [alert addButtonWithTitle:@"Commit and Quit"];
+    if (!can_commit) {
+        alert.informativeText = open == 1 ? @"It failed, so it can only roll back." : @"They failed, so they can only roll back.";
+    } else if (failed == 0) {
+        alert.informativeText = @"Commit before Rova quits, or roll back.";
+    } else {
+        alert.informativeText = [NSString
+            stringWithFormat:@"Commit before Rova quits, or roll back. %u of them failed and roll back either way.", failed];
+    }
+    if (can_commit) {
+        [alert addButtonWithTitle:@"Commit and Quit"];
+    }
     [alert addButtonWithTitle:@"Roll Back and Quit"];
     [alert addButtonWithTitle:@"Cancel"];
     NSModalResponse response = [alert runModal];
-    if (response == NSAlertSecondButtonReturn) {
+    NSModalResponse rollback = can_commit ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
+    if (response == rollback) {
         return NSTerminateNow;
     }
-    if (response != NSAlertFirstButtonReturn) {
+    if (!can_commit || response != NSAlertFirstButtonReturn) {
         return NSTerminateCancel;
     }
     if (!session.commit_all()) {
@@ -522,7 +534,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [_view syncWorkspace];
     StrView why = session.tab(failed).store.status_message();
     NSString* text = why.len ? [[NSString alloc] initWithBytes:why.ptr length:why.len encoding:NSUTF8StringEncoding] : nil;
-    [self reportError:(text ?: @"The transaction is still open.").UTF8String
+    NSString* fallback = session.has_open_transaction(failed) ? @"The transaction is still open."
+                                                               : @"The server rolled the transaction back.";
+    [self reportError:(text ?: fallback).UTF8String
                 title:[NSString stringWithFormat:@"Could not commit Query %u", session.query_number(failed)]];
 }
 

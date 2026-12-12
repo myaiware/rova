@@ -60,11 +60,13 @@ public:
     bool has_open_transaction(uint32_t index) const;
     bool transaction_failed(uint32_t index) const;
     uint32_t open_transaction_count() const;
+    uint32_t failed_transaction_count() const;
     // Commits, and closes the tab in refresh() once the commit went through; a failed commit keeps it open.
     bool commit_and_close(uint32_t index);
     // Query numbers of tabs refresh() closed, for the editor to forget.
     bool take_closed_query(uint32_t* number);
-    // Commits every open transaction before a quit, or does nothing while one of them runs a statement.
+    // Commits every open transaction that has not failed before a quit, or does nothing while one of them runs a
+    // statement.
     bool commit_all();
     CommitState commit_state(uint32_t* failed_index) const;
     bool is_query_tab(uint32_t index) const {
@@ -155,6 +157,7 @@ private:
     static const RunSummary& summary_of(const QueryTab& q);
     static bool running_of(const QueryTab& q);
     void close_finished_commits();
+    bool commit_went_through(uint32_t index) const;
     struct Text;
     void build_text(Text* out, uint64_t now_ns) const;
 

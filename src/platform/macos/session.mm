@@ -522,6 +522,14 @@ uint32_t Session::open_transaction_count() const {
     return n;
 }
 
+uint32_t Session::failed_transaction_count() const {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        n += transaction_failed(query_order_[i]) ? 1 : 0;
+    }
+    return n;
+}
+
 bool Session::commit_and_close(uint32_t index) {
     if (!run_transaction_command(index, TxCommand::Commit)) {
         return false;
@@ -548,7 +556,8 @@ bool Session::commit_all() {
         uint32_t index = query_order_[i];
         QueryTab& q = query(index);
         q.quit_commit = false;
-        if (has_open_transaction(index) && !running_of(q) && run_transaction_command(index, TxCommand::Commit)) {
+        if (has_open_transaction(index) && !transaction_failed(index) && !running_of(q) &&
+            run_transaction_command(index, TxCommand::Commit)) {
             q.quit_commit = true;
         }
     }
@@ -566,13 +575,20 @@ CommitState Session::commit_state(uint32_t* failed_index) const {
         if (running_of(q)) {
             return CommitState::Running;
         }
-        if (summary_of(q).tx != TxState::Idle || tabs_[index].store.load_state() != LoadState::Done) {
+        if (!commit_went_through(index)) {
             *failed_index = index;
             return CommitState::Failed;
         }
         state = CommitState::Done;
     }
     return state;
+}
+
+// PostgreSQL answers COMMIT in a failed transaction with the tag ROLLBACK and no error.
+bool Session::commit_went_through(uint32_t index) const {
+    const RunSummary& r = summary_of(query(index));
+    return r.tx == TxState::Idle && tabs_[index].store.load_state() == LoadState::Done &&
+           strcmp(r.tag, "ROLLBACK") != 0;
 }
 
 void Session::close_finished_commits() {
@@ -584,7 +600,7 @@ void Session::close_finished_commits() {
             continue;
         }
         q.close_when_done = false;
-        if (summary_of(q).tx != TxState::Idle || tabs_[index].store.load_state() != LoadState::Done) {
+        if (!commit_went_through(index)) {
             i++;
             continue;
         }
