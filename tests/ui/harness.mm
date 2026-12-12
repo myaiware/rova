@@ -655,7 +655,9 @@ static Step waitQuery(NSString* column, NSString* firstCell, uint64_t rows) {
 
 // A query tab on the open server connection: the statement at the cursor runs on the tab's own connection.
 static void addServerQuery(NSString* name, NSString* sql, NSString* column, NSString* value) {
+    NSString* rowsKey = [name stringByAppendingString:@" database rows"];
     add([name stringByAppendingString:@" new query"], ^BOOL {
+        gVars[rowsKey] = @(dbStore().row_count());
         return menuAction(@"Query", @"New Query");
     });
     add([name stringByAppendingString:@" editor"], waitEditor([name stringByAppendingString:@" query tab shows its editor"]));
@@ -668,7 +670,8 @@ static void addServerQuery(NSString* name, NSString* sql, NSString* column, NSSt
         return menuAction(@"File", @"Close Query");
     });
     add([name stringByAppendingString:@" back to the database tab"], ^BOOL {
-        expect(rova::app().session.active() == rova::kDatabaseTab && dbStore().row_count() > 0,
+        expect(rova::app().session.active() == rova::kDatabaseTab && dbStore().load_state() == rova::LoadState::Done &&
+                   dbStore().row_count() == [gVars[rowsKey] unsignedLongLongValue],
                [name stringByAppendingString:@" closing the query tab shows the database tab with its rows"]);
         return YES;
     });
