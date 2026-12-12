@@ -2,6 +2,8 @@
 
 #import <QuartzCore/QuartzCore.h>
 
+#import "sql_editor.hpp"
+
 #include "app_state.hpp"
 #include "frame.hpp"
 #include "render/hud.hpp"
@@ -116,6 +118,11 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     NSProcessInfoThermalState _autoThermal;
     bool _windowIdPrinted;
     CGSize _lastDrawableSize;
+    RovaSqlEditor* _editor;
+    uint32_t _shownTab;
+    uint32_t _shownQuery;
+    bool _draggingSplitter;
+    CGFloat _splitterGrab;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -123,6 +130,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     if (self) {
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        _shownTab = UINT32_MAX;
     }
     return self;
 }
@@ -160,6 +168,9 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
         configure_layer(_hud, 2);
         _hud.anchorPoint = CGPointZero;
         [[self mainLayer] addSublayer:_hud];
+    }
+    if (!_editor) {
+        _editor = [[RovaSqlEditor alloc] initWithHost:self target:self runAction:@selector(runActiveQuery:)];
     }
     [self reloadGeometry];
 
@@ -244,8 +255,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
                              static_cast<float>(scale),        static_cast<float>(top),
                              static_cast<float>(left),         kHudWidthPt + 16};
     a.session.set_window(viewport);
-    a.session.active_grid().mark_dirty();
-    [self wake];
+    [self syncWorkspace];
     if (hud_resized) {
         [self drawHud:YES];
     }
@@ -255,6 +265,64 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     if (_link.paused) {
         _link.paused = NO;
     }
+}
+
+- (void)syncWorkspace {
+    Session& session = app().session;
+    uint32_t active = session.active();
+    WorkspaceLayout layout = session.layout();
+    if (session.is_query_tab(active) && _editor) {
+        uint32_t number = session.query_number(active);
+        NSRect frame = NSMakeRect(layout.editor.x, layout.editor.y, layout.editor.w, layout.editor.h);
+        [_editor showQuery:number dialect:session.query_dialect(active) frame:frame];
+        if (number != _shownQuery) {
+            [self.window makeFirstResponder:_editor.textView];
+        }
+        _shownQuery = number;
+    } else if (_editor.isShowing) {
+        NSResponder* focus = self.window.firstResponder;
+        bool editing = [focus isKindOfClass:[NSView class]] && [(NSView*)focus isDescendantOf:_editor.scrollView];
+        [_editor hide];
+        if (editing) {
+            [self.window makeFirstResponder:self];
+        }
+        _shownQuery = 0;
+    }
+    _shownTab = active;
+    [self.window invalidateCursorRectsForView:self];
+    session.active_grid().mark_dirty();
+    [self wake];
+}
+
+- (void)runActiveQuery:(id)sender {
+    Session& session = app().session;
+    uint32_t active = session.active();
+    if (!session.is_query_tab(active)) {
+        return;
+    }
+    NSString* reason = nil;
+    NSString* sql = [_editor sqlToRun:&reason];
+    const char* utf8 = sql.UTF8String;
+    if (!utf8) {
+        session.set_query_note(active, reason.UTF8String ?: "Enter a query");
+    } else {
+        session.run_query(active, StrView{utf8, static_cast<uint32_t>(strlen(utf8))});
+    }
+    session.active_grid().mark_dirty();
+    [self wake];
+}
+
+- (void)closeQueryAtIndex:(uint32_t)index {
+    Session& session = app().session;
+    uint32_t number = session.query_number(index);
+    if (!session.close_tab(index)) {
+        return;
+    }
+    [_editor forgetQuery:number];
+    if (number == _shownQuery) {
+        _shownQuery = 0;
+    }
+    [self syncWorkspace];
 }
 
 #pragma mark Frame loop
@@ -274,6 +342,9 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
 
         // Sampled before refresh() so a load that ends in between still gets its final frame drawn.
         bool busy = session.busy();
+        if (session.active() != _shownTab) {
+            [self syncWorkspace];
+        }
         bool changed = session.refresh();
         GridView& grid = session.active_grid();
         if (changed) {
@@ -534,32 +605,95 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
 }
 
 - (void)mouseDown:(NSEvent*)event {
-    [self.window makeFirstResponder:self];
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     float x = static_cast<float>(point.x);
     float y = static_cast<float>(point.y);
     Session& session = app().session;
-    ChromeHit hit = session.chrome_view().hit_test(x, y);
-    if (hit.kind == ChromeHitKind::Tab) {
-        session.select_tab(session.tab_at(hit.tab));
-        [self wake];
-        return;
-    }
     WorkspaceLayout layout = session.layout();
-    if (hit.kind == ChromeHitKind::None && y < layout.tab_bar.h) {
-        [self.window performWindowDragWithEvent:event];
+    ChromeHit hit = session.chrome_view().hit_test(x, y);
+    switch (hit.kind) {
+        case ChromeHitKind::Tab:
+            session.select_tab(session.tab_at(hit.tab));
+            [self syncWorkspace];
+            return;
+        case ChromeHitKind::CloseTab:
+            [self closeQueryAtIndex:session.tab_at(hit.tab)];
+            return;
+        case ChromeHitKind::AddTab:
+            [NSApp sendAction:@selector(newQuery:) to:nil from:self];
+            return;
+        case ChromeHitKind::Splitter:
+            _draggingSplitter = true;
+            _splitterGrab = point.y - layout.splitter.y;
+            return;
+        case ChromeHitKind::None:
+            break;
+    }
+    if (y < layout.tab_bar.h) {
+        if (event.clickCount == 2) {
+            NSString* action = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+            if ([action isEqualToString:@"Minimize"]) {
+                [self.window performMiniaturize:nil];
+            } else if (![action isEqualToString:@"None"]) {
+                [self.window performZoom:nil];
+            }
+        } else {
+            [self.window performWindowDragWithEvent:event];
+        }
         return;
     }
+    [self.window makeFirstResponder:self];
     GridView& grid = session.active_grid();
     uint64_t row;
     uint32_t col;
-    if (grid.hit_test_cell(x - layout.results.x, y - layout.results.y, &row, &col)) {
+    if (session.shows_grid() && grid.hit_test_cell(x - layout.results.x, y - layout.results.y, &row, &col)) {
         grid.set_cursor(row, col);
         [self wake];
     }
 }
 
+- (void)mouseDragged:(NSEvent*)event {
+    if (!_draggingSplitter) {
+        return;
+    }
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    Session& session = app().session;
+    session.set_editor_height(static_cast<float>(point.y - _splitterGrab) - session.layout().editor.y);
+    [self syncWorkspace];
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    _draggingSplitter = false;
+}
+
+// A middle click closes a query tab, as in a browser.
+- (void)otherMouseUp:(NSEvent*)event {
+    if (event.buttonNumber != 2) {
+        return;
+    }
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    Session& session = app().session;
+    ChromeHit hit = session.chrome_view().hit_test(static_cast<float>(point.x), static_cast<float>(point.y));
+    if (hit.kind == ChromeHitKind::Tab || hit.kind == ChromeHitKind::CloseTab) {
+        [self closeQueryAtIndex:session.tab_at(hit.tab)];
+    }
+}
+
+- (void)resetCursorRects {
+    WorkspaceLayout layout = app().session.layout();
+    if (layout.splitter.h > 0) {
+        NSRect grab = NSMakeRect(layout.splitter.x, layout.splitter.y - 3, layout.splitter.w, layout.splitter.h + 6);
+        [self addCursorRect:grab cursor:[NSCursor resizeUpDownCursor]];
+    }
+}
+
 - (void)keyDown:(NSEvent*)event {
+    NSEventModifierFlags flags = event.modifierFlags;
+    if (event.keyCode == 48 && (flags & NSEventModifierFlagControl)) {
+        [NSApp sendAction:(flags & NSEventModifierFlagShift) ? @selector(previousTab:) : @selector(nextTab:) to:nil
+                     from:self];
+        return;
+    }
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         [super keyDown:event];
         return;

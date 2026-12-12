@@ -3,6 +3,7 @@
 #include "core/table_store.hpp"
 #include "db/mysql_source.hpp"
 #include "db/pg_source.hpp"
+#include "db/sql_lexer.hpp"
 #include "db/sqlite_source.hpp"
 #include "render/chrome_view.hpp"
 #include "render/grid_view.hpp"
@@ -13,7 +14,11 @@ namespace rova {
 
 inline constexpr uint32_t kBenchmarkTab = 0;
 inline constexpr uint32_t kDatabaseTab = 1;
-inline constexpr uint32_t kTabCount = 2;
+inline constexpr uint32_t kFirstQueryTab = 2;
+inline constexpr uint32_t kMaxQueryTabs = 32;
+inline constexpr uint32_t kTabCount = kFirstQueryTab + kMaxQueryTabs;
+inline constexpr float kDefaultEditorHeightPt = 220.0f;
+static_assert(kTabCount <= kMaxWorkspaceTabs);
 
 enum class DbKind : uint8_t { None, Sqlite, Postgres, Mysql };
 
@@ -34,28 +39,52 @@ public:
     bool open_mysql(const char* url, const char* sql);
     // Reruns the open PostgreSQL or MySQL connection with another query.
     bool run_sql(const char* sql);
+    // Closes the database tab; query tabs keep their own connection.
     void close_database();
 
+    // A query tab on the open connection; returns its tab index, or -1 with error() set.
+    int32_t open_query_tab();
+    bool run_query(uint32_t index, StrView sql);
+    void stop_query(uint32_t index);
+    // Waits for the tab's query to stop, so a PostgreSQL cancel can block for a slow server.
+    bool close_tab(uint32_t index);
+    bool is_query_tab(uint32_t index) const {
+        return index >= kFirstQueryTab && index < kTabCount && tabs_[index].present;
+    }
+    bool query_running(uint32_t index) const;
+    // Unique for the life of the process, so the shell can key editor state by it.
+    uint32_t query_number(uint32_t index) const;
+    SqlDialect query_dialect(uint32_t index) const;
+    // Shown in the status bar until the tab runs again.
+    void set_query_note(uint32_t index, const char* note);
+    bool can_open_query_tab() const;
+
     bool select_tab(uint32_t index);
+    bool step_tab(int direction);
     bool step_table(int direction);
     bool reload();
 
     bool refresh();
+    // Any loader of any tab, so a background tab that finishes still gets its label redrawn.
     bool busy() const;
 
     // The whole content view; each grid gets the results area of its tab.
     void set_window(const GridViewport& window);
+    void set_editor_height(float height_pt);
+    float editor_height() const { return editor_height_pt_; }
     WorkspaceLayout layout() const;
     WorkspaceChrome workspace_chrome();
     ChromeView& chrome_view() { return chrome_view_; }
     // The tab drawn at a position of the tab bar.
     uint32_t tab_at(uint32_t position) const;
+    // False for a query tab that has not run yet: its results area shows a hint instead.
+    bool shows_grid() const;
 
     Tab& tab(uint32_t index) { return tabs_[index]; }
     Tab& active_tab() { return tabs_[active_]; }
     GridView& active_grid() { return tabs_[active_].grid; }
     uint32_t active() const { return active_; }
-    uint32_t visible_tab_count() const { return tabs_[kDatabaseTab].present ? 2 : 1; }
+    uint32_t visible_tab_count() const;
 
     DbKind db_kind() const { return kind_; }
     uint32_t table_count() const { return source_.table_count(); }
@@ -78,14 +107,37 @@ public:
     void go_to_row(uint64_t one_based_row);
 
 private:
+    // url holds the password of a server connection; it is wiped when the tab closes.
+    struct QueryTab {
+        SqliteSource sqlite;
+        PgSource pg;
+        MysqlSource mysql;
+        DbKind kind = DbKind::None;
+        uint32_t number = 0;
+        uint64_t started_ns = 0;
+        uint64_t finished_ns = 0;
+        bool ran = false;
+        char url[kServerUrlCap] = {};
+        char label[128] = {};
+        char note[160] = {};
+    };
+
     bool load_current();
     void stop_loaders();
+    void apply_viewports();
     void set_error(StrView message);
     bool open_server(DbKind kind, const char* url, const char* sql);
+    uint32_t visible_tabs(uint32_t* out) const;
+    QueryTab& query(uint32_t index) { return queries_[index - kFirstQueryTab]; }
+    const QueryTab& query(uint32_t index) const { return queries_[index - kFirstQueryTab]; }
     struct Text;
-    void build_text(Text* out) const;
+    void build_text(Text* out, uint64_t now_ns) const;
 
     Tab tabs_[kTabCount];
+    QueryTab queries_[kMaxQueryTabs];
+    uint32_t query_order_[kMaxQueryTabs] = {};
+    uint32_t query_count_ = 0;
+    uint32_t next_query_number_ = 0;
     uint32_t active_ = 0;
     DbKind kind_ = DbKind::None;
     uint32_t table_index_ = 0;
@@ -98,6 +150,7 @@ private:
     char error_[512] = {};
 
     ChromeView chrome_view_;
+    float editor_height_pt_ = kDefaultEditorHeightPt;
     char labels_[kTabCount][320] = {};
     char status_[512] = {};
     WorkspaceTab chrome_tabs_[kTabCount] = {};
