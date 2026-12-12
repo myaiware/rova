@@ -1,9 +1,11 @@
 #include "db/sqlite_source.hpp"
 
 #include "db/load_common.hpp"
+#include "db/sqlite_session.hpp"
 
 #include <charconv>
 #include <sqlite3.h>
+#include <unistd.h>
 
 namespace rova {
 
@@ -12,7 +14,142 @@ using detail::cstr_view;
 
 namespace {
 constexpr size_t kNamesReserveBytes = size_t(4) << 20;
+constexpr size_t kScratchReserveBytes = size_t(16) << 20;
+constexpr int kBusyTries = 500;
+constexpr useconds_t kBusySleepUs = 10'000;
+constexpr int kProgressOps = 1000;
+
+// Waits up to 5 s for another connection's lock, and stops waiting once the run is cancelled.
+int busy_wait(void* cancel, int count) {
+    if (static_cast<const std::atomic<bool>*>(cancel)->load(std::memory_order_acquire) || count >= kBusyTries) {
+        return 0;
+    }
+    usleep(kBusySleepUs);
+    return 1;
 }
+
+int progress_check(void* cancel) {
+    return static_cast<const std::atomic<bool>*>(cancel)->load(std::memory_order_acquire) ? 1 : 0;
+}
+
+// Steps a prepared statement into the store; *msg points at a constant or at errbuf.
+LoadState stream_statement(sqlite3* db, sqlite3_stmt* stmt, TableStore* store, const std::atomic<bool>& cancel,
+                           char* errbuf, size_t cap, const char** msg) {
+    *msg = "";
+    const uint32_t cols = static_cast<uint32_t>(sqlite3_column_count(stmt));
+    if (!store->begin_materialized(cols)) {
+        *msg = "Cannot allocate result columns";
+        return LoadState::Failed;
+    }
+
+    detail::SchemaProbe probe;
+    probe.init(cols);
+    bool schema_done = false;
+    auto publish_schema = [&] {
+        if (schema_done) {
+            return;
+        }
+        schema_done = true;
+        for (uint32_t c = 0; c < cols; c++) {
+            probe.apply(store, c, cstr_view(sqlite3_column_name(stmt, static_cast<int>(c))));
+        }
+        store->publish_schema();
+        store->publish_rows();
+    };
+
+    LoadState final_state = LoadState::Done;
+    uint64_t rows = 0;
+    bool stop = false;
+    while (!stop) {
+        const int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) {
+            break;
+        }
+        if (rc != SQLITE_ROW) {
+            if (rc == SQLITE_INTERRUPT || cancel.load(std::memory_order_acquire)) {
+                final_state = LoadState::Cancelled;
+            } else {
+                final_state = LoadState::Failed;
+                copy_cstr(errbuf, cap, sqlite3_errmsg(db));
+                *msg = errbuf;
+            }
+            break;
+        }
+        if (cols > 0) {
+            CellSlice* slots = store->append_row();
+            if (slots == nullptr) {
+                final_state = LoadState::Truncated;
+                *msg = "Result truncated: arena capacity reached";
+                break;
+            }
+            const bool tracking = rows < detail::kFirstBatchRows;
+            for (uint32_t c = 0; c < cols; c++) {
+                const int ci = static_cast<int>(c);
+                CellKind kind = CellKind::Null;
+                const char* p = nullptr;
+                size_t n = 0;
+                char num[32];
+                switch (sqlite3_column_type(stmt, ci)) {
+                    case SQLITE_INTEGER:
+                        n = rova_format_i64(sqlite3_column_int64(stmt, ci), num, sizeof num);
+                        p = num;
+                        kind = CellKind::Integer;
+                        break;
+                    case SQLITE_FLOAT: {
+                        const auto res = std::to_chars(num, num + sizeof num, sqlite3_column_double(stmt, ci));
+                        n = static_cast<size_t>(res.ptr - num);
+                        p = num;
+                        kind = CellKind::Real;
+                        break;
+                    }
+                    case SQLITE_TEXT:
+                        p = reinterpret_cast<const char*>(sqlite3_column_text(stmt, ci));
+                        n = static_cast<size_t>(sqlite3_column_bytes(stmt, ci));
+                        kind = CellKind::Text;
+                        break;
+                    case SQLITE_BLOB:
+                        p = static_cast<const char*>(sqlite3_column_blob(stmt, ci));
+                        n = static_cast<size_t>(sqlite3_column_bytes(stmt, ci));
+                        kind = CellKind::Blob;
+                        break;
+                    default:
+                        break;
+                }
+                if (!detail::put_cell(store, &slots[c], kind, p, n)) {
+                    final_state = LoadState::Truncated;
+                    *msg = "Result truncated: arena capacity reached";
+                    stop = true;
+                    break;
+                }
+                if (tracking) {
+                    probe.note(c, kind, p, n);
+                }
+            }
+        }
+        rows++;
+        if (rows == detail::kFirstBatchRows) {
+            publish_schema();
+        } else if (schema_done && rows % detail::kPublishEveryRows == 0) {
+            store->publish_rows();
+        }
+        if (rows % detail::kCancelCheckEveryRows == 0 && cancel.load(std::memory_order_acquire)) {
+            final_state = LoadState::Cancelled;
+            break;
+        }
+    }
+    publish_schema();
+    return final_state;
+}
+
+// sqlite3_changes keeps the count of the last INSERT, UPDATE or DELETE, so only a statement that wrote rows reads it.
+bool writes_rows(sqlite3_stmt* stmt, const char* tag) {
+    if (sqlite3_stmt_readonly(stmt) || sqlite3_column_count(stmt) != 0) {
+        return false;
+    }
+    return strcmp(tag, "INSERT") == 0 || strcmp(tag, "UPDATE") == 0 || strcmp(tag, "DELETE") == 0 ||
+           strcmp(tag, "REPLACE") == 0 || strcmp(tag, "WITH") == 0;
+}
+}  // namespace
 
 SqliteSource::~SqliteSource() { close(); }
 
@@ -123,6 +260,8 @@ bool SqliteSource::open(const char* path) {
     path_ = {path_copy, static_cast<uint32_t>(path_len)};
     tables_ = tables;
     table_count_ = count;
+    // Set after the table list, which runs on the caller's thread where no cancel can end a lock wait.
+    sqlite3_busy_handler(db, busy_wait, &cancel_);
     db_ = db;
     return true;
 }
@@ -231,115 +370,147 @@ void SqliteSource::run_worker() {
         busy_.store(false, std::memory_order_release);
         return;
     }
+    char errbuf[512];
+    const char* msg = "";
+    const LoadState state = stream_statement(db_, stmt, store, cancel_, errbuf, sizeof errbuf, &msg);
+    sqlite3_finalize(stmt);
+    store->finish(state, cstr_view(msg));
+    busy_.store(false, std::memory_order_release);
+}
 
-    const uint32_t cols = static_cast<uint32_t>(sqlite3_column_count(stmt));
-    if (!store->begin_materialized(cols)) {
-        store->finish(LoadState::Failed, cstr_view("Cannot allocate result columns"));
-        sqlite3_finalize(stmt);
-        busy_.store(false, std::memory_order_release);
-        return;
+SqliteSession::~SqliteSession() { close(); }
+
+bool SqliteSession::running() const { return busy_.load(std::memory_order_acquire); }
+
+StrView SqliteSession::error() const { return cstr_view(error_); }
+
+void SqliteSession::cancel() { cancel_.store(true, std::memory_order_release); }
+
+void SqliteSession::join_worker() {
+    if (worker_running_) {
+        pthread_join(worker_, nullptr);
+        worker_running_ = false;
     }
+}
 
-    detail::SchemaProbe probe;
-    probe.init(cols);
-    bool schema_done = false;
-    auto publish_schema = [&] {
-        if (schema_done) {
+bool SqliteSession::open(const char* path) {
+    error_[0] = '\0';
+    if (running()) {
+        copy_cstr(error_, sizeof error_, "A query is running");
+        return false;
+    }
+    if (path == nullptr || path[0] == '\0' || strlen(path) >= sizeof path_) {
+        copy_cstr(error_, sizeof error_, "Invalid database path");
+        return false;
+    }
+    close();
+    copy_cstr(path_, sizeof path_, path);
+    return true;
+}
+
+void SqliteSession::close() {
+    cancel_.store(true, std::memory_order_release);
+    join_worker();
+    if (db_ != nullptr) {
+        sqlite3_close_v2(db_);
+        db_ = nullptr;
+    }
+    path_[0] = '\0';
+    summary_ = RunSummary{};
+    cancel_.store(false, std::memory_order_release);
+}
+
+bool SqliteSession::run_async(StrView sql, TableStore* dst) {
+    error_[0] = '\0';
+    if (running()) {
+        copy_cstr(error_, sizeof error_, "A query is running");
+        return false;
+    }
+    if (!is_open()) {
+        copy_cstr(error_, sizeof error_, "No database is open");
+        return false;
+    }
+    if (dst == nullptr || sql.ptr == nullptr || sql.len == 0) {
+        copy_cstr(error_, sizeof error_, "Invalid query");
+        return false;
+    }
+    join_worker();
+    if (!scratch_.valid() && !scratch_.reserve(kScratchReserveBytes)) {
+        copy_cstr(error_, sizeof error_, "Cannot reserve memory");
+        return false;
+    }
+    scratch_.reset();
+    char* copy = static_cast<char*>(scratch_.alloc(static_cast<size_t>(sql.len) + 1, 1));
+    if (copy == nullptr) {
+        copy_cstr(error_, sizeof error_, "Query too long");
+        return false;
+    }
+    memcpy(copy, sql.ptr, sql.len);
+    copy[sql.len] = '\0';
+    sql_ = copy;
+    sql_len_ = sql.len;
+    dst->reset();
+    target_ = dst;
+    cancel_.store(false, std::memory_order_release);
+    busy_.store(true, std::memory_order_release);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    const int rc = pthread_create(&worker_, &attr, &SqliteSession::worker_main, this);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        busy_.store(false, std::memory_order_release);
+        copy_cstr(error_, sizeof error_, "Cannot start worker thread");
+        return false;
+    }
+    worker_running_ = true;
+    return true;
+}
+
+void* SqliteSession::worker_main(void* self) {
+    static_cast<SqliteSession*>(self)->run_worker();
+    return nullptr;
+}
+
+void SqliteSession::run_worker() {
+    TableStore* store = target_;
+    RunSummary summary;
+    detail::copy_statement_tag({sql_, sql_len_}, summary.tag, sizeof summary.tag, false);
+    char errbuf[512];
+    const char* msg = "";
+    LoadState state = LoadState::Failed;
+    if (db_ == nullptr) {
+        sqlite3* db = nullptr;
+        if (sqlite3_open_v2(path_, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+            copy_cstr(errbuf, sizeof errbuf, db != nullptr ? sqlite3_errmsg(db) : "Out of memory");
+            sqlite3_close(db);
+            summary_ = summary;
+            store->finish(LoadState::Failed, cstr_view(errbuf));
+            busy_.store(false, std::memory_order_release);
             return;
         }
-        schema_done = true;
-        for (uint32_t c = 0; c < cols; c++) {
-            probe.apply(store, c, cstr_view(sqlite3_column_name(stmt, static_cast<int>(c))));
+        sqlite3_busy_handler(db, busy_wait, &cancel_);
+        sqlite3_progress_handler(db, kProgressOps, progress_check, &cancel_);
+        db_ = db;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql_, static_cast<int>(sql_len_), &stmt, nullptr) != SQLITE_OK || stmt == nullptr) {
+        if (stmt == nullptr && sqlite3_errcode(db_) == SQLITE_OK) {
+            msg = "Empty statement";
+        } else {
+            copy_cstr(errbuf, sizeof errbuf, sqlite3_errmsg(db_));
+            msg = errbuf;
         }
-        store->publish_schema();
-        store->publish_rows();
-    };
-
-    LoadState final_state = LoadState::Done;
-    const char* final_msg = "";
-    char errbuf[512];
-    uint64_t rows = 0;
-    bool stop = false;
-    while (!stop) {
-        const int rc = sqlite3_step(stmt);
-        if (rc == SQLITE_DONE) {
-            break;
-        }
-        if (rc != SQLITE_ROW) {
-            if (rc == SQLITE_INTERRUPT || cancel_.load(std::memory_order_acquire)) {
-                final_state = LoadState::Cancelled;
-            } else {
-                final_state = LoadState::Failed;
-                copy_cstr(errbuf, sizeof errbuf, sqlite3_errmsg(db_));
-                final_msg = errbuf;
-            }
-            break;
-        }
-        if (cols > 0) {
-            CellSlice* slots = store->append_row();
-            if (slots == nullptr) {
-                final_state = LoadState::Truncated;
-                final_msg = "Result truncated: arena capacity reached";
-                break;
-            }
-            const bool tracking = rows < detail::kFirstBatchRows;
-            for (uint32_t c = 0; c < cols; c++) {
-                const int ci = static_cast<int>(c);
-                CellKind kind = CellKind::Null;
-                const char* p = nullptr;
-                size_t n = 0;
-                char num[32];
-                switch (sqlite3_column_type(stmt, ci)) {
-                    case SQLITE_INTEGER:
-                        n = rova_format_i64(sqlite3_column_int64(stmt, ci), num, sizeof num);
-                        p = num;
-                        kind = CellKind::Integer;
-                        break;
-                    case SQLITE_FLOAT: {
-                        const auto res = std::to_chars(num, num + sizeof num, sqlite3_column_double(stmt, ci));
-                        n = static_cast<size_t>(res.ptr - num);
-                        p = num;
-                        kind = CellKind::Real;
-                        break;
-                    }
-                    case SQLITE_TEXT:
-                        p = reinterpret_cast<const char*>(sqlite3_column_text(stmt, ci));
-                        n = static_cast<size_t>(sqlite3_column_bytes(stmt, ci));
-                        kind = CellKind::Text;
-                        break;
-                    case SQLITE_BLOB:
-                        p = static_cast<const char*>(sqlite3_column_blob(stmt, ci));
-                        n = static_cast<size_t>(sqlite3_column_bytes(stmt, ci));
-                        kind = CellKind::Blob;
-                        break;
-                    default:
-                        break;
-                }
-                if (!detail::put_cell(store, &slots[c], kind, p, n)) {
-                    final_state = LoadState::Truncated;
-                    final_msg = "Result truncated: arena capacity reached";
-                    stop = true;
-                    break;
-                }
-                if (tracking) {
-                    probe.note(c, kind, p, n);
-                }
-            }
-        }
-        rows++;
-        if (rows == detail::kFirstBatchRows) {
-            publish_schema();
-        } else if (schema_done && rows % detail::kPublishEveryRows == 0) {
-            store->publish_rows();
-        }
-        if (rows % detail::kCancelCheckEveryRows == 0 && cancel_.load(std::memory_order_acquire)) {
-            final_state = LoadState::Cancelled;
-            break;
+    } else {
+        state = stream_statement(db_, stmt, store, cancel_, errbuf, sizeof errbuf, &msg);
+        if (state == LoadState::Done && writes_rows(stmt, summary.tag)) {
+            summary.affected_rows = sqlite3_changes64(db_);
         }
     }
-    publish_schema();
     sqlite3_finalize(stmt);
-    store->finish(final_state, cstr_view(final_msg));
+    summary.tx = sqlite3_get_autocommit(db_) ? TxState::Idle : TxState::Open;
+    summary_ = summary;
+    store->finish(state, cstr_view(msg));
     busy_.store(false, std::memory_order_release);
 }
 

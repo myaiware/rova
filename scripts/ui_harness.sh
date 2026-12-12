@@ -8,11 +8,12 @@ usage: scripts/ui_harness.sh [-b BUILD_DIR] [-s] [SCENARIO ...]
 
   -b BUILD_DIR  build folder with Rova.app and librova_ui_harness.dylib, default build
   -s            also capture each screenshot with screencapture (needs Screen Recording permission)
-  SCENARIO      create, stale, unreadable, badport, removefail, summary, query; default all of them.
+  SCENARIO      create, stale, unreadable, badport, removefail, summary, query, quit; default all of them.
                 purge removes what failed runs left under the scratch Keychain service
 
 create needs ROVA_TEST_PG_CONNINFO and ROVA_TEST_MYSQL_URL, stale needs ROVA_TEST_PG_CONNINFO;
-without them those scenarios are skipped. Rova takes the focus for a few seconds per scenario.
+without them those scenarios are skipped; quit adds a failed PostgreSQL transaction when it is set.
+Rova takes the focus for a few seconds per scenario.
 Exit 0 when every scenario that ran passed, 1 otherwise, 2 for a usage error.
 EOF
     exit 2
@@ -30,11 +31,11 @@ while getopts "b:sh" opt; do
 done
 shift $((OPTIND - 1))
 if [ $# -eq 0 ]; then
-    set -- create stale unreadable badport removefail summary query
+    set -- create stale unreadable badport removefail summary query quit
 fi
 for scenario in "$@"; do
     case $scenario in
-        create | stale | unreadable | badport | removefail | summary | query | purge) ;;
+        create | stale | unreadable | badport | removefail | summary | query | quit | purge) ;;
         *)
             echo "unknown scenario: $scenario" >&2
             usage

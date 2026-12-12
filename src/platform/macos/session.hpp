@@ -1,9 +1,12 @@
 #pragma once
 
 #include "core/table_store.hpp"
+#include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
+#include "db/pg_session.hpp"
 #include "db/pg_source.hpp"
 #include "db/sql_lexer.hpp"
+#include "db/sqlite_session.hpp"
 #include "db/sqlite_source.hpp"
 #include "render/chrome_view.hpp"
 #include "render/grid_view.hpp"
@@ -21,6 +24,8 @@ inline constexpr float kDefaultEditorHeightPt = 220.0f;
 static_assert(kTabCount <= kMaxWorkspaceTabs);
 
 enum class DbKind : uint8_t { None, Sqlite, Postgres, Mysql };
+enum class TxCommand : uint8_t { Begin, Commit, Rollback };
+enum class CommitState : uint8_t { None, Running, Done, Failed };
 
 struct Tab {
     TableStore store;
@@ -42,12 +47,28 @@ public:
     // Closes the database tab; query tabs keep their own connection.
     void close_database();
 
-    // A query tab on the open connection; returns its tab index, or -1 with error() set.
+    // A query tab with its own connection, kept until the tab closes; returns its index, or -1 with error() set.
     int32_t open_query_tab();
+    // Refused while the tab runs; a query never cancels the one before it.
     bool run_query(uint32_t index, StrView sql);
+    // Asks the server to stop and returns at once.
     void stop_query(uint32_t index);
-    // Waits for the tab's query to stop, so a PostgreSQL cancel can block for a slow server.
+    // Closes the connection, which rolls back an open transaction.
     bool close_tab(uint32_t index);
+    bool run_transaction_command(uint32_t index, TxCommand command);
+    // An open or failed transaction that closing the tab would roll back.
+    bool has_open_transaction(uint32_t index) const;
+    bool transaction_failed(uint32_t index) const;
+    uint32_t open_transaction_count() const;
+    uint32_t failed_transaction_count() const;
+    // Commits, and closes the tab in refresh() once the commit went through; a failed commit keeps it open.
+    bool commit_and_close(uint32_t index);
+    // Query numbers of tabs refresh() closed, for the editor to forget.
+    bool take_closed_query(uint32_t* number);
+    // Commits every open transaction that has not failed before a quit, or does nothing while one of them runs a
+    // statement.
+    bool commit_all();
+    CommitState commit_state(uint32_t* failed_index) const;
     bool is_query_tab(uint32_t index) const {
         return index >= kFirstQueryTab && index < kTabCount && tabs_[index].present;
     }
@@ -109,10 +130,13 @@ public:
 private:
     // url holds the password of a server connection; it is wiped when the tab closes.
     struct QueryTab {
-        SqliteSource sqlite;
-        PgSource pg;
-        MysqlSource mysql;
+        SqliteSession sqlite;
+        PgSession pg;
+        MysqlSession mysql;
         DbKind kind = DbKind::None;
+        TxState tx_before = TxState::Unknown;
+        bool close_when_done = false;
+        bool quit_commit = false;
         uint32_t number = 0;
         uint64_t started_ns = 0;
         uint64_t finished_ns = 0;
@@ -130,6 +154,10 @@ private:
     uint32_t visible_tabs(uint32_t* out) const;
     QueryTab& query(uint32_t index) { return queries_[index - kFirstQueryTab]; }
     const QueryTab& query(uint32_t index) const { return queries_[index - kFirstQueryTab]; }
+    static const RunSummary& summary_of(const QueryTab& q);
+    static bool running_of(const QueryTab& q);
+    void close_finished_commits();
+    bool commit_went_through(uint32_t index) const;
     struct Text;
     void build_text(Text* out, uint64_t now_ns) const;
 
@@ -153,8 +181,12 @@ private:
     float editor_height_pt_ = kDefaultEditorHeightPt;
     char labels_[kTabCount][320] = {};
     char status_[512] = {};
+    char placeholder_[256] = {};
     WorkspaceTab chrome_tabs_[kTabCount] = {};
     uint32_t status_len_ = 0;
+    uint32_t placeholder_len_ = 0;
+    uint32_t closed_numbers_[kMaxQueryTabs] = {};
+    uint32_t closed_count_ = 0;
     uint32_t label_len_[kTabCount] = {};
 
     bool prompt_active_ = false;

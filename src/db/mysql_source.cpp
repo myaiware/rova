@@ -1,6 +1,7 @@
 #include "db/mysql_source.hpp"
 
 #include "db/load_common.hpp"
+#include "db/mysql_session.hpp"
 
 #include <cstdio>
 
@@ -298,6 +299,7 @@ struct MysqlApi {
     decltype(&mysql_next_result_nonblocking) next_result;
     decltype(&mysql_more_results) more_results;
     decltype(&mysql_field_count) field_count;
+    decltype(&mysql_affected_rows) affected_rows;
     decltype(&mysql_use_result) use_result;
     decltype(&mysql_num_fields) num_fields;
     decltype(&mysql_fetch_fields) fetch_fields;
@@ -335,6 +337,7 @@ void load_mysql() {
         bind(lib, "mysql_real_query_nonblocking", &api.query) &&
         bind(lib, "mysql_next_result_nonblocking", &api.next_result) &&
         bind(lib, "mysql_more_results", &api.more_results) && bind(lib, "mysql_field_count", &api.field_count) &&
+        bind(lib, "mysql_affected_rows", &api.affected_rows) &&
         bind(lib, "mysql_use_result", &api.use_result) && bind(lib, "mysql_num_fields", &api.num_fields) &&
         bind(lib, "mysql_fetch_fields", &api.fetch_fields) &&
         bind(lib, "mysql_fetch_row_nonblocking", &api.fetch_row) &&
@@ -368,20 +371,31 @@ enum class Step : uint8_t { Done, Failed, Cancelled, TimedOut };
 // A failed call closes the socket but leaves its number in net.fd, where another thread may have reused it.
 int live_fd(const MYSQL* m) { return m->net.vio != nullptr ? m->net.fd : 0; }
 
+// Up to two flags end a wait: a session stops on its own cancel or on close.
+struct Stop {
+    const std::atomic<bool>* a;
+    const std::atomic<bool>* b;
+    Stop(const std::atomic<bool>* x = nullptr, const std::atomic<bool>* y = nullptr) : a(x), b(y) {}
+    bool set() const {
+        return (a != nullptr && a->load(std::memory_order_acquire)) || (b != nullptr && b->load(std::memory_order_acquire));
+    }
+};
+
 // The nonblocking calls do not say which direction they wait on. Nearly every wait is a read,
-// so this polls for input and backs off from 1 ms to cover the rest.
-template <class Call>
-Step drive(MYSQL* m, const std::atomic<bool>* cancel, uint64_t deadline_ns, Call call, net_async_status* status,
-           uint64_t tcp_deadline_ns = 0) {
+// so this polls for input and backs off from 1 ms to cover the rest. tick runs on every wait.
+template <class Call, class Tick>
+Step drive_ticking(MYSQL* m, Stop stop, uint64_t deadline_ns, Call call, net_async_status* status,
+                   uint64_t tcp_deadline_ns, Tick tick) {
     int backoff_ms = 1;
     for (;;) {
         *status = call();
         if (*status != NET_ASYNC_NOT_READY) {
             return *status == NET_ASYNC_ERROR ? Step::Failed : Step::Done;
         }
-        if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+        if (stop.set()) {
             return Step::Cancelled;
         }
+        tick();
         // net.fd stays 0 until the TCP handshake completes, and 0 is stdin.
         const int fd = live_fd(m);
         const uint64_t now = now_ns();
@@ -392,6 +406,12 @@ Step drive(MYSQL* m, const std::atomic<bool>* cancel, uint64_t deadline_ns, Call
         const int ready = fd > 0 ? poll(&p, 1, backoff_ms) : poll(nullptr, 0, backoff_ms);
         backoff_ms = ready > 0 ? 1 : std::min(backoff_ms * 2, kPollSliceMs);
     }
+}
+
+template <class Call>
+Step drive(MYSQL* m, Stop stop, uint64_t deadline_ns, Call call, net_async_status* status,
+           uint64_t tcp_deadline_ns = 0) {
+    return drive_ticking(m, stop, deadline_ns, call, status, tcp_deadline_ns, [] {});
 }
 
 // Freeing an unfinished result first reads every remaining row, so the socket is shut down beforehand.
@@ -406,8 +426,8 @@ void abort_connection(MYSQL* m, MYSQL_RES* res) {
     g_my.close(m);
 }
 
-MYSQL* connect_to(const MysqlUrl& url, const char* host, const std::atomic<bool>* cancel, uint64_t deadline_ns,
-                  uint64_t tcp_deadline_ns, Step* step, unsigned* code, char* err, size_t cap) {
+MYSQL* connect_to(const MysqlUrl& url, const char* host, Stop cancel, uint64_t deadline_ns, uint64_t tcp_deadline_ns,
+                  unsigned long flags, Step* step, unsigned* code, char* err, size_t cap) {
     *code = 0;
     MYSQL* m = g_my.init(nullptr);
     if (m == nullptr) {
@@ -429,8 +449,7 @@ MYSQL* connect_to(const MysqlUrl& url, const char* host, const std::atomic<bool>
     *step = drive(
         m, cancel, deadline_ns,
         [&] {
-            return g_my.connect(m, host, url.user, url.password, url.database, url.port, url.socket,
-                                CLIENT_MULTI_STATEMENTS);
+            return g_my.connect(m, host, url.user, url.password, url.database, url.port, url.socket, flags);
         },
         &status, tcp_deadline_ns);
     if (*step == Step::Done) {
@@ -446,15 +465,15 @@ MYSQL* connect_to(const MysqlUrl& url, const char* host, const std::atomic<bool>
 
 // The nonblocking connect gives up after the first address a name resolves to (::1 for localhost, which an
 // IPv4-only server refuses), so each address is tried here. *address receives the one that answered.
-MYSQL* open_connection(const MysqlUrl& url, const char* pinned, const std::atomic<bool>* cancel, uint64_t timeout_ns,
-                       Step* step, char* err, size_t cap, char* address, size_t address_cap) {
+MYSQL* open_connection(const MysqlUrl& url, const char* pinned, Stop cancel, uint64_t timeout_ns, Step* step, char* err,
+                       size_t cap, char* address, size_t address_cap, unsigned long flags = CLIENT_MULTI_STATEMENTS) {
     const uint64_t deadline = now_ns() + timeout_ns;
     unsigned code = 0;
     if (address != nullptr) {
         address[0] = '\0';
     }
     if (pinned != nullptr && pinned[0] != '\0') {
-        return connect_to(url, pinned, cancel, deadline, 0, step, &code, err, cap);
+        return connect_to(url, pinned, cancel, deadline, 0, flags, step, &code, err, cap);
     }
     // Same test as the library, which takes only lowercase localhost as its socket.
     const bool socket = url.socket != nullptr || (url.port == 0 && strcmp(url.host, "localhost") == 0);
@@ -464,7 +483,7 @@ MYSQL* open_connection(const MysqlUrl& url, const char* pinned, const std::atomi
     addrinfo* list = nullptr;
     // VERIFY_IDENTITY checks the certificate against the name handed to the library, so the name stays.
     if (socket || url.ssl_mode == MysqlSslMode::VerifyIdentity || getaddrinfo(url.host, nullptr, &hints, &list) != 0) {
-        return connect_to(url, url.host, cancel, deadline, 0, step, &code, err, cap);
+        return connect_to(url, url.host, cancel, deadline, 0, flags, step, &code, err, cap);
     }
     *step = Step::Failed;
     copy_cstr(err, cap, "No usable address for the host");
@@ -475,7 +494,7 @@ MYSQL* open_connection(const MysqlUrl& url, const char* pinned, const std::atomi
             continue;
         }
         const uint64_t tcp_deadline = a->ai_next != nullptr ? now_ns() + kAddressTimeoutNs : 0;
-        m = connect_to(url, ip, cancel, deadline, tcp_deadline, step, &code, err, cap);
+        m = connect_to(url, ip, cancel, deadline, tcp_deadline, flags, step, &code, err, cap);
         if (m != nullptr) {
             if (address != nullptr) {
                 copy_cstr(address, address_cap, ip);
@@ -512,7 +531,7 @@ void kill_query(const MysqlUrl& url, const char* address, unsigned long thread_i
 
 // mysql_fetch_row_nonblocking reports any error that ends a stream as CR_COMMANDS_OUT_OF_SYNC,
 // so the server is asked for the real one. A lost connection leaves no server to ask.
-Step stream_error(MYSQL* m, const std::atomic<bool>* cancel, char* err, size_t cap) {
+Step stream_error(MYSQL* m, Stop cancel, char* err, size_t cap) {
     if (m->net.vio == nullptr) {
         copy_cstr(err, cap, "Lost connection to MySQL server during query");
         return Step::Done;
@@ -583,36 +602,43 @@ CellKind kind_from_field(const MYSQL_FIELD& f) {
     }
 }
 
-}  // namespace
+// One statement on a connected handle. A one-shot run (kept false) tears the connection down on any stop, as
+// MysqlSource always did. A kept run sends KILL QUERY and drains what the server still sends, so the handle
+// and its open transaction survive; only a lost connection or a close takes the handle down.
+struct Statement {
+    MYSQL* m;
+    const MysqlUrl* url;
+    const char* address;
+    unsigned long thread_id;
+    const std::atomic<bool>* cancel;
+    const std::atomic<bool>* closing;
+    bool kept;
+    const char* sql;
+    uint32_t sql_len;
+    TableStore* store;
+    bool handle_closed;
+    bool lost;
+    bool in_transaction;
+    int64_t affected;
+};
 
-bool MysqlSource::available() { return ensure_mysql(); }
+constexpr unsigned kClientGone = 2006;
+constexpr unsigned kClientLost = 2013;
+constexpr unsigned kClientIdleTimeout = 4031;
 
-void MysqlSource::run_worker() {
-    g_my.thread_init();
-    TableStore* store = target_;
+void run_statement(Statement& st) {
+    MYSQL* const m = st.m;
+    TableStore* const store = st.store;
+    const bool kept = st.kept;
     char errbuf[1024];
-    char address[NI_MAXHOST];
-    Step step = Step::Done;
-    MYSQL* m = open_connection(url_, nullptr, &cancel_, kConnectTimeoutNs, &step, errbuf, sizeof errbuf, address,
-                               sizeof address);
-    if (m == nullptr) {
-        if (step == Step::Cancelled) {
-            store->finish(LoadState::Cancelled, cstr_view(""));
-        } else {
-            store->finish(LoadState::Failed, cstr_view(step == Step::TimedOut ? "Connection timed out" : errbuf));
-        }
-        busy_.store(false, std::memory_order_release);
-        g_my.thread_end();
-        return;
-    }
-    const unsigned long thread_id = g_my.thread_id(m);
-
     LoadState final_state = LoadState::Done;
     const char* final_msg = "";
     bool began = false;
     bool schema_done = false;
     bool teardown = false;
     bool kill = false;
+    bool killed = false;
+    bool dropping = false;
     uint32_t cols = 0;
     uint64_t rows = 0;
     uint64_t seen = 0;
@@ -620,17 +646,54 @@ void MysqlSource::run_worker() {
     CellKind kinds[kMaxColumns];
     CellKind cell_kinds[kMaxColumns];
     MYSQL_RES* res = nullptr;
+    // A kept run waits on close alone and handles cancel itself; a one-shot run waits on cancel.
+    const Stop wait_stop = kept ? Stop(st.closing) : Stop(st.cancel);
 
+    auto send_kill = [&] {
+        if (!killed) {
+            killed = true;
+            kill_query(*st.url, st.address, st.thread_id);
+        }
+    };
+    // First reason wins. A kept run keeps reading and drops the rows; a one-shot run ends the connection.
     auto stop = [&](LoadState state, const char* msg, bool server_still_running) {
-        final_state = state;
-        final_msg = msg;
+        if (!kept) {
+            final_state = state;
+            final_msg = msg;
+            teardown = true;
+            kill = server_still_running;
+            return;
+        }
+        if (final_state == LoadState::Done) {
+            final_state = state;
+            final_msg = msg;
+        }
+        dropping = true;
+        if (server_still_running) {
+            send_kill();
+        }
+    };
+    auto abandon = [&] {
+        final_state = LoadState::Cancelled;
+        final_msg = "";
         teardown = true;
-        kill = server_still_running;
+        kill = true;
+    };
+    auto poll_cancel = [&] {
+        if (kept && !killed && st.cancel->load(std::memory_order_acquire)) {
+            stop(LoadState::Cancelled, "", true);
+        }
     };
     auto server_error = [&] {
+        if (kept && killed) {
+            return;
+        }
         copy_cstr(errbuf, sizeof errbuf, g_my.error_message(m));
         final_state = LoadState::Failed;
         final_msg = errbuf;
+    };
+    auto run = [&](auto call, net_async_status* status) {
+        return drive_ticking(m, wait_stop, 0, call, status, 0, poll_cancel);
     };
     auto publish_schema = [&] {
         if (!began || schema_done) {
@@ -665,13 +728,37 @@ void MysqlSource::run_worker() {
         }
         return true;
     };
+    auto append = [&](MYSQL_RES* r, MYSQL_ROW row) {
+        CellSlice* slots = store->append_row();
+        if (slots == nullptr) {
+            return false;
+        }
+        const unsigned long* lengths = g_my.fetch_lengths(r);
+        const bool tracking = rows < detail::kFirstBatchRows;
+        for (uint32_t c = 0; c < cols; c++) {
+            const CellKind kind = row[c] == nullptr ? CellKind::Null : cell_kinds[c];
+            const size_t len = row[c] == nullptr ? 0 : static_cast<size_t>(lengths[c]);
+            if (!detail::put_cell(store, &slots[c], kind, row[c], len)) {
+                return false;
+            }
+            if (tracking) {
+                probe.note(c, kind, row[c], len);
+            }
+        }
+        return true;
+    };
     // Rows of a later result with a different width are read and dropped, as in PgSource. One of the same
     // width keeps its own cell kinds, so its bytes are not drawn as the first result's numbers or text.
     auto stream = [&](MYSQL_RES* r) {
         bool keep = true;
-        if (!began) {
+        if (dropping) {
+            keep = false;
+        } else if (!began) {
             if (!begin_from(r)) {
-                return false;
+                if (!kept) {
+                    return false;
+                }
+                keep = false;
             }
         } else if (g_my.num_fields(r) != cols) {
             keep = false;
@@ -684,47 +771,37 @@ void MysqlSource::run_worker() {
         net_async_status status;
         for (;;) {
             MYSQL_ROW row = nullptr;
-            const Step s = drive(m, &cancel_, 0, [&] { return g_my.fetch_row(r, &row); }, &status);
+            const Step s = run([&] { return g_my.fetch_row(r, &row); }, &status);
             if (s == Step::Cancelled) {
-                stop(LoadState::Cancelled, "", true);
+                abandon();
                 return false;
             }
             if (s == Step::Failed || (row == nullptr && g_my.error_number(m) != 0)) {
                 if (g_my.error_number(m) != CR_COMMANDS_OUT_OF_SYNC) {
                     server_error();
-                } else if (stream_error(m, &cancel_, errbuf, sizeof errbuf) == Step::Cancelled) {
-                    stop(LoadState::Cancelled, "", false);
-                } else {
+                } else if (stream_error(m, wait_stop, errbuf, sizeof errbuf) == Step::Cancelled) {
+                    // The statement has already ended, so this cancel needs no KILL.
+                    final_state = LoadState::Cancelled;
+                    final_msg = "";
+                    teardown = true;
+                } else if (!(kept && killed)) {
                     final_state = LoadState::Failed;
                     final_msg = errbuf;
                 }
-                teardown = true;
+                teardown = teardown || !kept;
                 return false;
             }
             if (row == nullptr) {
                 return true;
             }
-            if (keep && cols > 0) {
-                CellSlice* slots = store->append_row();
-                if (slots == nullptr) {
+            if (!dropping && keep) {
+                if (cols > 0 && !append(r, row)) {
                     stop(LoadState::Truncated, "Result truncated: arena capacity reached", true);
-                    return false;
-                }
-                const unsigned long* lengths = g_my.fetch_lengths(r);
-                const bool tracking = rows < detail::kFirstBatchRows;
-                for (uint32_t c = 0; c < cols; c++) {
-                    const CellKind kind = row[c] == nullptr ? CellKind::Null : cell_kinds[c];
-                    const size_t len = row[c] == nullptr ? 0 : static_cast<size_t>(lengths[c]);
-                    if (!detail::put_cell(store, &slots[c], kind, row[c], len)) {
-                        stop(LoadState::Truncated, "Result truncated: arena capacity reached", true);
+                    if (!kept) {
                         return false;
                     }
-                    if (tracking) {
-                        probe.note(c, kind, row[c], len);
-                    }
+                    continue;
                 }
-            }
-            if (keep) {
                 rows++;
                 if (rows == detail::kFirstBatchRows) {
                     publish_schema();
@@ -732,18 +809,26 @@ void MysqlSource::run_worker() {
                     store->publish_rows();
                 }
             }
-            if (++seen % detail::kCancelCheckEveryRows == 0 && cancel_.load(std::memory_order_acquire)) {
-                stop(LoadState::Cancelled, "", true);
-                return false;
+            if (++seen % detail::kCancelCheckEveryRows == 0) {
+                if (kept) {
+                    if (st.closing->load(std::memory_order_acquire)) {
+                        abandon();
+                        return false;
+                    }
+                    poll_cancel();
+                } else if (st.cancel->load(std::memory_order_acquire)) {
+                    stop(LoadState::Cancelled, "", true);
+                    return false;
+                }
             }
         }
     };
 
     net_async_status status;
-    step = drive(m, &cancel_, 0, [&] { return g_my.query(m, sql_, sql_len_); }, &status);
+    Step step = run([&] { return g_my.query(m, st.sql, st.sql_len); }, &status);
     for (;;) {
         if (step == Step::Cancelled) {
-            stop(LoadState::Cancelled, "", true);
+            abandon();
             break;
         }
         if (step == Step::Failed) {
@@ -751,6 +836,7 @@ void MysqlSource::run_worker() {
             break;
         }
         if (g_my.field_count(m) > 0) {
+            st.affected = -1;
             res = g_my.use_result(m);
             if (res == nullptr) {
                 server_error();
@@ -762,23 +848,37 @@ void MysqlSource::run_worker() {
             }
             g_my.free_result(res);
             res = nullptr;
+        } else {
+            st.affected = static_cast<int64_t>(g_my.affected_rows(m));
         }
         if (!g_my.more_results(m)) {
             break;
         }
-        step = drive(m, &cancel_, 0, [&] { return g_my.next_result(m); }, &status);
+        step = run([&] { return g_my.next_result(m); }, &status);
         if (step == Step::Done && status == NET_ASYNC_COMPLETE_NO_MORE_RESULTS) {
             break;
         }
     }
 
+    if (kept && !teardown) {
+        const unsigned code = g_my.error_number(m);
+        if (m->net.vio == nullptr || code == kClientGone || code == kClientLost || code == kClientIdleTimeout) {
+            st.lost = true;
+            teardown = true;
+        }
+    }
+    st.in_transaction = (m->server_status & SERVER_STATUS_IN_TRANS) != 0;
     if (teardown) {
         if (kill) {
-            kill_query(url_, address, thread_id);
+            send_kill();
         }
         abort_connection(m, res);
-    } else {
+        st.handle_closed = true;
+    } else if (!kept) {
         g_my.close(m);
+        st.handle_closed = true;
+    } else if (res != nullptr) {
+        g_my.free_result(res);
     }
     if (!began && final_state != LoadState::Failed) {
         store->begin_materialized(0);
@@ -786,6 +886,84 @@ void MysqlSource::run_worker() {
     }
     publish_schema();
     store->finish(final_state, cstr_view(final_msg));
+}
+
+}  // namespace
+
+bool MysqlSource::available() { return ensure_mysql(); }
+
+void MysqlSource::run_worker() {
+    g_my.thread_init();
+    TableStore* store = target_;
+    char errbuf[1024];
+    char address[NI_MAXHOST];
+    Step step = Step::Done;
+    MYSQL* m = open_connection(url_, nullptr, &cancel_, kConnectTimeoutNs, &step, errbuf, sizeof errbuf, address,
+                               sizeof address);
+    if (m == nullptr) {
+        if (step == Step::Cancelled) {
+            store->finish(LoadState::Cancelled, cstr_view(""));
+        } else {
+            store->finish(LoadState::Failed, cstr_view(step == Step::TimedOut ? "Connection timed out" : errbuf));
+        }
+        busy_.store(false, std::memory_order_release);
+        g_my.thread_end();
+        return;
+    }
+    Statement st = {m,     &url_, address, g_my.thread_id(m), &cancel_, nullptr, false,
+                    sql_,  sql_len_, store, false,             false,   false,   -1};
+    run_statement(st);
+    busy_.store(false, std::memory_order_release);
+    g_my.thread_end();
+}
+
+// Session half: the handle is kept in handle_ between runs.
+
+// close() also runs it on the caller's thread, which needs the client's thread state too.
+void MysqlSession::drop_handle() {
+    if (handle_ != nullptr) {
+        g_my.thread_init();
+        g_my.close(static_cast<MYSQL*>(handle_));
+        handle_ = nullptr;
+    }
+}
+
+bool MysqlSession::available() { return ensure_mysql(); }
+
+void MysqlSession::run_worker() {
+    g_my.thread_init();
+    TableStore* store = target_;
+    char errbuf[1024];
+    RunSummary out = {};
+    memcpy(out.tag, tag_, sizeof out.tag);
+    bool finished = false;
+    if (handle_ == nullptr) {
+        Step step = Step::Done;
+        handle_ = open_connection(url_, nullptr, Stop(&cancel_, &closing_), kConnectTimeoutNs, &step, errbuf,
+                                  sizeof errbuf, address_, sizeof address_, CLIENT_MULTI_STATEMENTS | CLIENT_FOUND_ROWS);
+        if (handle_ == nullptr) {
+            if (step == Step::Cancelled) {
+                store->finish(LoadState::Cancelled, cstr_view(""));
+            } else {
+                store->finish(LoadState::Failed, cstr_view(step == Step::TimedOut ? "Connection timed out" : errbuf));
+            }
+            finished = true;
+        } else {
+            thread_id_ = g_my.thread_id(static_cast<MYSQL*>(handle_));
+        }
+    }
+    if (!finished) {
+        Statement st = {static_cast<MYSQL*>(handle_), &url_, address_, thread_id_, &cancel_, &closing_, true,
+                        sql_,                         sql_len_, store,  false,      false,   false,    -1};
+        run_statement(st);
+        out.affected_rows = st.affected;
+        out.connection_lost = st.lost;
+        out.tx = st.handle_closed ? TxState::Unknown : st.in_transaction ? TxState::Open : TxState::Idle;
+        if (st.handle_closed) {
+            handle_ = nullptr;
+        }
+    }
+    summary_ = out;
     busy_.store(false, std::memory_order_release);
     g_my.thread_end();
 }
@@ -799,6 +977,15 @@ bool ensure_mysql() { return false; }
 bool MysqlSource::available() { return false; }
 
 void MysqlSource::run_worker() {}
+
+bool MysqlSession::available() { return false; }
+
+void MysqlSession::run_worker() {
+    thread_id_ = 0;
+    address_[0] = '\0';
+}
+
+void MysqlSession::drop_handle() { handle_ = nullptr; }
 
 #endif
 
@@ -872,6 +1059,127 @@ bool MysqlSource::query_async(const char* url, StrView sql, TableStore* dst) {
 
 void* MysqlSource::worker_main(void* self) {
     static_cast<MysqlSource*>(self)->run_worker();
+    return nullptr;
+}
+
+
+MysqlSession::~MysqlSession() { close(); }
+
+bool MysqlSession::running() const { return busy_.load(std::memory_order_acquire); }
+
+const RunSummary& MysqlSession::summary() const { return summary_; }
+
+bool MysqlSession::is_open() const { return open_; }
+
+StrView MysqlSession::error() const { return cstr_view(error_); }
+
+void MysqlSession::cancel() {
+    if (busy_.load(std::memory_order_acquire)) {
+        cancel_.store(true, std::memory_order_release);
+    }
+}
+
+void MysqlSession::join_worker() {
+    if (worker_started_) {
+        pthread_join(worker_, nullptr);
+        worker_started_ = false;
+    }
+}
+
+void MysqlSession::close() {
+    if (worker_started_) {
+        closing_.store(true, std::memory_order_release);
+        cancel_.store(true, std::memory_order_release);
+        join_worker();
+        closing_.store(false, std::memory_order_release);
+        cancel_.store(false, std::memory_order_release);
+        busy_.store(false, std::memory_order_release);
+    }
+    drop_handle();
+    wipe(url_buf_, sizeof url_buf_);
+    url_ = {};
+    open_ = false;
+}
+
+bool MysqlSession::open(const char* url) {
+    error_[0] = '\0';
+    if (busy_.load(std::memory_order_acquire)) {
+        copy_cstr(error_, sizeof error_, "A statement is still running");
+        return false;
+    }
+    if (url == nullptr) {
+        copy_cstr(error_, sizeof error_, "Invalid MySQL URL");
+        return false;
+    }
+    close();
+    const char* why = nullptr;
+    if (!parse_mysql_url(cstr_view(url), url_buf_, sizeof url_buf_, &url_, &why)) {
+        wipe(url_buf_, sizeof url_buf_);
+        url_ = {};
+        snprintf(error_, sizeof error_, "Invalid MySQL URL: %s", why);
+        return false;
+    }
+    open_ = true;
+    return true;
+}
+
+bool MysqlSession::run_async(StrView sql, TableStore* dst) {
+    error_[0] = '\0';
+    if (busy_.load(std::memory_order_acquire)) {
+        copy_cstr(error_, sizeof error_, "A statement is already running");
+        return false;
+    }
+    if (!ensure_mysql()) {
+        copy_cstr(error_, sizeof error_,
+                  ROVA_HAVE_MYSQL ? "MySQL support is not available (libmysqlclient not found or a different version)"
+                                  : "MySQL support not built");
+        return false;
+    }
+    if (!open_) {
+        copy_cstr(error_, sizeof error_, "The session is not open");
+        return false;
+    }
+    if (dst == nullptr || sql.ptr == nullptr || sql.len == 0) {
+        copy_cstr(error_, sizeof error_, "Invalid query");
+        return false;
+    }
+    join_worker();
+    scratch_.purge();
+    if (!scratch_.valid() && !scratch_.reserve(kScratchReserveBytes)) {
+        copy_cstr(error_, sizeof error_, "Cannot reserve memory");
+        return false;
+    }
+    sql_ = static_cast<char*>(scratch_.alloc(static_cast<size_t>(sql.len) + 1, 1));
+    if (sql_ == nullptr) {
+        copy_cstr(error_, sizeof error_, "Query too long");
+        return false;
+    }
+    memcpy(sql_, sql.ptr, sql.len);
+    sql_[sql.len] = '\0';
+    sql_len_ = sql.len;
+    detail::copy_statement_tag(sql, tag_, sizeof tag_, true);
+    dst->reset();
+    summary_ = {};
+    target_ = dst;
+    cancel_.store(false, std::memory_order_release);
+    closing_.store(false, std::memory_order_release);
+    busy_.store(true, std::memory_order_release);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    const int rc = pthread_create(&worker_, &attr, &MysqlSession::worker_main, this);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        busy_.store(false, std::memory_order_release);
+        copy_cstr(error_, sizeof error_, "Cannot start worker thread");
+        return false;
+    }
+    worker_started_ = true;
+    return true;
+}
+
+void* MysqlSession::worker_main(void* self) {
+    static_cast<MysqlSession*>(self)->run_worker();
     return nullptr;
 }
 

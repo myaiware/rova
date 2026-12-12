@@ -2,9 +2,12 @@
 #include "core/table_store.hpp"
 #include "core/text.h"
 #include "db/connection_url.hpp"
+#include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
+#include "db/pg_session.hpp"
 #include "db/pg_source.hpp"
 #include "db/sql_lexer.hpp"
+#include "db/sqlite_session.hpp"
 #include "db/sqlite_source.hpp"
 
 #include <chrono>
@@ -534,6 +537,134 @@ static void test_sqlite_internal_tables() {
     unlink(db_path);
 }
 
+// Runs one statement on a kept session and waits for it.
+template <class Session>
+static bool session_run(Session& s, const char* sql, TableStore* store, int max_ms = 10000) {
+    if (!s.run_async(StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, store)) {
+        return false;
+    }
+    for (int i = 0; i < max_ms && s.running(); i++) {
+        usleep(1000);
+    }
+    return !s.running();
+}
+
+template <class Session>
+static double session_cancel_ms(Session& s, int max_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    s.cancel();
+    for (int i = 0; i < max_ms && s.running(); i++) {
+        usleep(1000);
+    }
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static void test_sqlite_session() {
+    const char* tmp = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = "/tmp";
+    }
+    char db_path[1024];
+    std::snprintf(db_path, sizeof db_path, "%s/rova_session_test_%d.db", tmp, static_cast<int>(getpid()));
+    unlink(db_path);
+    sqlite3* other = nullptr;
+    CHECK(sqlite3_open(db_path, &other) == SQLITE_OK);
+    exec_ok(other, "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)");
+    exec_ok(other, "INSERT INTO items VALUES (1, 'one'), (2, 'two')");
+    auto other_count = [&] {
+        sqlite3_stmt* st = nullptr;
+        int n = -1;
+        if (sqlite3_prepare_v2(other, "SELECT count(*) FROM items", -1, &st, nullptr) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+        return n;
+    };
+
+    SqliteSession s;
+    TableStore store;
+    CHECK((!s.run_async(StrView{"SELECT 1", 8}, &store) && !s.is_open()));
+    CHECK(s.open(db_path) && s.is_open());
+
+    CHECK(session_run(s, "CREATE TEMP TABLE scratch(x)", &store));
+    CHECK(store.load_state() == LoadState::Done && s.summary().tx == TxState::Idle);
+    CHECK(std::strcmp(s.summary().tag, "CREATE") == 0 && s.summary().affected_rows == -1);
+    CHECK(session_run(s, "-- two rows\nINSERT INTO scratch VALUES (1), (2)", &store));
+    CHECK(s.summary().affected_rows == 2 && std::strcmp(s.summary().tag, "INSERT") == 0);
+    CHECK(session_run(s, "SELECT count(*) FROM scratch", &store));
+    CHECK(store.row_count() == 1 && eq(store.cell(0, 0).text, "2") && s.summary().affected_rows == -1);
+
+    CHECK(session_run(s, "BEGIN", &store) && s.summary().tx == TxState::Open);
+    CHECK(session_run(s, "INSERT INTO items VALUES (3, 'three')", &store) && s.summary().affected_rows == 1);
+    CHECK(other_count() == 2);
+    CHECK(session_run(s, "SELECT count(*) FROM items", &store) && eq(store.cell(0, 0).text, "3"));
+    CHECK(s.summary().tx == TxState::Open);
+    CHECK(session_run(s, "ROLLBACK", &store) && s.summary().tx == TxState::Idle);
+    CHECK(other_count() == 2);
+    CHECK(session_run(s, "BEGIN", &store));
+    CHECK(session_run(s, "INSERT INTO items VALUES (3, 'three')", &store));
+    CHECK(session_run(s, "COMMIT", &store) && s.summary().tx == TxState::Idle);
+    CHECK(other_count() == 3);
+    CHECK(session_run(s, "UPDATE items SET name = name", &store) && s.summary().affected_rows == 3);
+    CHECK(session_run(s, "SELECT 1", &store) && s.summary().affected_rows == -1);
+
+    CHECK(session_run(s, "SELEC 1", &store) && store.load_state() == LoadState::Failed);
+    CHECK(eq(store.status_message(), "near \"SELEC\": syntax error"));
+    CHECK(session_run(s, "-- nothing", &store) && store.load_state() == LoadState::Failed);
+
+    static constexpr char kEndless[] =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+    CHECK((s.run_async(StrView{kEndless, sizeof kEndless - 1}, &store)));
+    CHECK((!s.run_async(StrView{"SELECT 1", 8}, &store) && eq(s.error(), "A query is running")));
+    usleep(100000);
+    CHECK(session_cancel_ms(s, 2000) < 500);
+    CHECK(store.load_state() == LoadState::Cancelled);
+    CHECK(session_run(s, "SELECT 7", &store) && eq(store.cell(0, 0).text, "7"));
+
+    // Phase 0: interrupting a write ends the whole transaction, not just the statement.
+    CHECK(session_run(s, "BEGIN", &store));
+    CHECK(session_run(s, "INSERT INTO items VALUES (4, 'four')", &store));
+    static constexpr char kEndlessWrite[] =
+        "INSERT INTO scratch WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c";
+    CHECK((s.run_async(StrView{kEndlessWrite, sizeof kEndlessWrite - 1}, &store)));
+    usleep(100000);
+    CHECK(session_cancel_ms(s, 2000) < 500);
+    CHECK(store.load_state() == LoadState::Cancelled && s.summary().tx == TxState::Idle);
+    CHECK(session_run(s, "SELECT count(*) FROM items", &store) && eq(store.cell(0, 0).text, "3"));
+
+    exec_ok(other, "BEGIN IMMEDIATE");
+    static constexpr char kInsert[] = "INSERT INTO items VALUES (5, 'five')";
+    CHECK((s.run_async(StrView{kInsert, sizeof kInsert - 1}, &store)));
+    usleep(100000);
+    CHECK(s.running());
+    CHECK(session_cancel_ms(s, 2000) < 500);
+    CHECK(store.load_state() == LoadState::Cancelled);
+    exec_ok(other, "ROLLBACK");
+    CHECK(session_run(s, kInsert, &store) && s.summary().affected_rows == 1);
+
+    char long_sql[20000];
+    std::memcpy(long_sql, "SELECT '", 8);
+    std::memset(long_sql + 8, 'y', 19000);
+    std::memcpy(long_sql + 19008, "' AS y", 7);
+    CHECK(session_run(s, long_sql, &store) && store.cell(0, 0).text.len == 19000);
+
+    CHECK((s.run_async(StrView{kEndless, sizeof kEndless - 1}, &store)));
+    usleep(50000);
+    const auto t0 = std::chrono::steady_clock::now();
+    s.close();
+    const double close_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(close_ms < 500);
+    CHECK(!s.is_open() && !s.running());
+
+    CHECK(s.open("/nonexistent/rova.db"));
+    CHECK(session_run(s, "SELECT 1", &store) && store.load_state() == LoadState::Failed);
+    CHECK(s.summary().tx == TxState::Unknown);
+    s.close();
+    sqlite3_close(other);
+    unlink(db_path);
+}
+
 template <class Source>
 static double cancel_ms_of(Source& source) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -553,6 +684,100 @@ static double cancel_ms(PgSource& pg) {
     const auto t0 = std::chrono::steady_clock::now();
     pg.cancel_and_wait();
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static void test_pg_session() {
+    const bool available = PgSession::available();
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (!available || conninfo == nullptr || *conninfo == '\0') {
+        std::printf("pg session: skipped (available=%d)\n", available ? 1 : 0);
+        return;
+    }
+    char table[64];
+    std::snprintf(table, sizeof table, "rova_session_test_%d", static_cast<int>(getpid()));
+    char sql[512];
+    PgSession s;
+    PgSession other;
+    TableStore store;
+    TableStore other_store;
+    CHECK(s.open(conninfo) && other.open(conninfo));
+    auto run = [&](PgSession& session, TableStore* dst, const char* format) {
+        std::snprintf(sql, sizeof sql, format, table);
+        return session_run(session, sql, dst);
+    };
+
+    CHECK(run(s, &store, "DROP TABLE IF EXISTS %s"));
+    CHECK(run(s, &store, "CREATE TABLE %s (id int PRIMARY KEY, name text)"));
+    CHECK(store.load_state() == LoadState::Done && std::strcmp(s.summary().tag, "CREATE") == 0);
+    CHECK(s.summary().tx == TxState::Idle && s.summary().affected_rows == -1);
+    CHECK(run(s, &store, "INSERT INTO %s VALUES (1, 'one'), (2, 'two')"));
+    CHECK(s.summary().affected_rows == 2 && std::strcmp(s.summary().tag, "INSERT") == 0);
+    CHECK(session_run(s, "CREATE TEMP TABLE scratch AS SELECT 41 + 1 AS x", &store));
+    CHECK(session_run(s, "SELECT x FROM scratch", &store) && eq(store.cell(0, 0).text, "42"));
+    CHECK(std::strcmp(s.summary().tag, "SELECT") == 0 && s.summary().affected_rows == -1);
+
+    CHECK(session_run(s, "BEGIN", &store) && s.summary().tx == TxState::Open);
+    CHECK(run(s, &store, "INSERT INTO %s VALUES (3, 'three')") && s.summary().affected_rows == 1);
+    CHECK(run(other, &other_store, "SELECT count(*) FROM %s") && eq(other_store.cell(0, 0).text, "2"));
+    CHECK(run(s, &store, "SELECT count(*) FROM %s") && eq(store.cell(0, 0).text, "3"));
+    CHECK(session_run(s, "ROLLBACK", &store) && s.summary().tx == TxState::Idle);
+    CHECK(std::strcmp(s.summary().tag, "ROLLBACK") == 0);
+    CHECK(run(s, &store, "UPDATE %s SET name = name") && s.summary().affected_rows == 2);
+
+    CHECK(session_run(s, "BEGIN", &store));
+    CHECK(session_run(s, "SELECT 1 / 0", &store) && store.load_state() == LoadState::Failed);
+    CHECK(s.summary().tx == TxState::Failed);
+    CHECK(session_run(s, "COMMIT", &store) && s.summary().tx == TxState::Idle);
+    CHECK(std::strcmp(s.summary().tag, "ROLLBACK") == 0);
+
+    static constexpr char kSleep[] = "SELECT pg_sleep(5)";
+    CHECK(session_run(s, "BEGIN", &store));
+    CHECK(run(s, &store, "INSERT INTO %s VALUES (4, 'four')"));
+    CHECK((s.run_async(StrView{kSleep, sizeof kSleep - 1}, &store)));
+    CHECK((!s.run_async(StrView{kSleep, sizeof kSleep - 1}, &store) && eq(s.error(), "A query is running")));
+    usleep(200000);
+    const double in_tx_ms = session_cancel_ms(s, 3000);
+    std::printf("pg session: cancel inside a transaction took %.1f ms\n", in_tx_ms);
+    CHECK(in_tx_ms < 1000);
+    CHECK(store.load_state() == LoadState::Cancelled && s.summary().tx == TxState::Failed);
+    CHECK(session_run(s, "ROLLBACK", &store) && s.summary().tx == TxState::Idle);
+    CHECK(run(s, &store, "SELECT count(*) FROM %s") && eq(store.cell(0, 0).text, "2"));
+    CHECK((s.run_async(StrView{kSleep, sizeof kSleep - 1}, &store)));
+    usleep(200000);
+    CHECK(session_cancel_ms(s, 3000) < 1000);
+    CHECK(store.load_state() == LoadState::Cancelled && s.summary().tx == TxState::Idle);
+    CHECK(session_run(s, "SELECT x FROM scratch", &store) && eq(store.cell(0, 0).text, "42"));
+
+    char long_sql[20000];
+    std::memcpy(long_sql, "SELECT '", 8);
+    std::memset(long_sql + 8, 'y', 19000);
+    std::memcpy(long_sql + 19008, "' AS y", 7);
+    CHECK(session_run(s, long_sql, &store) && store.cell(0, 0).text.len == 19000);
+
+    CHECK(session_run(s, "SELECT pg_backend_pid()", &store) && store.row_count() == 1);
+    char pid[32] = {};
+    std::memcpy(pid, store.cell(0, 0).text.ptr, store.cell(0, 0).text.len < 31 ? store.cell(0, 0).text.len : 31);
+    CHECK(session_run(s, "BEGIN", &store) && s.summary().tx == TxState::Open);
+    std::snprintf(sql, sizeof sql, "SELECT pg_terminate_backend(%s)", pid);
+    CHECK(session_run(other, sql, &other_store) && eq(other_store.cell(0, 0).text, "t"));
+    usleep(100000);
+    CHECK(session_run(s, "SELECT 1", &store) && store.load_state() == LoadState::Failed);
+    CHECK(s.summary().connection_lost && s.summary().tx == TxState::Unknown);
+    CHECK(session_run(s, "SELECT 2", &store) && eq(store.cell(0, 0).text, "2"));
+    CHECK(!s.summary().connection_lost && s.summary().tx == TxState::Idle);
+    CHECK(session_run(s, "SELECT count(*) FROM pg_tables WHERE tablename = 'scratch'", &store));
+    CHECK(eq(store.cell(0, 0).text, "0"));
+
+    CHECK((s.run_async(StrView{kSleep, sizeof kSleep - 1}, &store)));
+    usleep(200000);
+    const auto t0 = std::chrono::steady_clock::now();
+    s.close();
+    const double close_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("pg session: close while running took %.1f ms\n", close_ms);
+    CHECK(close_ms < 1000 && !s.is_open());
+
+    CHECK(run(other, &other_store, "DROP TABLE %s"));
+    other.close();
 }
 
 // A listening socket that never answers keeps the client inside the connection handshake.
@@ -1009,6 +1234,143 @@ static void test_mysql() {
     store.release();
 }
 
+static bool sess_wait(MysqlSession& s, int max_ms) {
+    for (int i = 0; i < max_ms && s.running(); i++) {
+        usleep(1000);
+    }
+    return !s.running();
+}
+
+static bool sess_run(MysqlSession& s, const char* sql, TableStore* store) {
+    return s.run_async(StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, store) && sess_wait(s, 30000);
+}
+
+static double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static bool first_cell_is(TableStore& store, const char* want) {
+    return store.row_count() >= 1 && eq(store.cell(0, 0).text, want);
+}
+
+static void test_mysql_session() {
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!MysqlSession::available() || url == nullptr || *url == '\0') {
+        std::printf("mysql session: skipped\n");
+        return;
+    }
+    MysqlSession s;
+    TableStore store;
+    CHECK(!s.run_async(StrView{"SELECT 1", 8}, &store) && s.error().len > 0);
+    CHECK(!s.is_open());
+    CHECK(s.open(url) && s.is_open());
+    CHECK(!s.run_async(StrView{"", 0}, &store));
+
+    CHECK(sess_run(s, "CREATE TEMPORARY TABLE rova_session_t (id INT, v INT)", &store));
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(s.summary().tx == TxState::Idle && s.summary().affected_rows == 0 && !s.summary().connection_lost);
+    CHECK(std::strcmp(s.summary().tag, "CREATE") == 0);
+
+    CHECK(sess_run(s, "/* c */ -- x\n select count(*) from rova_session_t", &store));
+    CHECK(store.load_state() == LoadState::Done && first_cell_is(store, "0"));
+    CHECK(s.summary().affected_rows == -1 && std::strcmp(s.summary().tag, "SELECT") == 0);
+
+    CHECK(sess_run(s, "BEGIN", &store));
+    CHECK(s.summary().tx == TxState::Open);
+    CHECK(sess_run(s, "INSERT INTO rova_session_t VALUES (1, 5)", &store));
+    CHECK(s.summary().tx == TxState::Open && s.summary().affected_rows == 1);
+    CHECK(std::strcmp(s.summary().tag, "INSERT") == 0);
+    CHECK(sess_run(s, "ROLLBACK", &store));
+    CHECK(s.summary().tx == TxState::Idle);
+    CHECK(sess_run(s, "SELECT count(*) FROM rova_session_t", &store));
+    CHECK(first_cell_is(store, "0"));
+
+    CHECK(sess_run(s, "INSERT INTO rova_session_t VALUES (1, 5)", &store));
+    CHECK(sess_run(s, "UPDATE rova_session_t SET v = 5 WHERE id = 1", &store));
+    CHECK(store.load_state() == LoadState::Done && s.summary().affected_rows == 1);
+
+    CHECK(sess_run(s, "SELEC 1", &store));
+    CHECK(store.load_state() == LoadState::Failed && s.summary().tx == TxState::Idle && !s.summary().connection_lost);
+    CHECK(sess_run(s, "SELECT 1", &store) && store.load_state() == LoadState::Done);
+
+    CHECK(sess_run(s, "DELETE FROM rova_session_t", &store));
+    CHECK(sess_run(s, "BEGIN", &store));
+    CHECK(sess_run(s, "INSERT INTO rova_session_t VALUES (2, 7)", &store));
+    const char* cancelled[] = {
+        "SELECT SLEEP(5)",
+        "SELECT 1 FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c",
+    };
+    for (const char* sql : cancelled) {
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(s.run_async(StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+        usleep(200000);
+        CHECK(s.running());
+        s.cancel();
+        CHECK(sess_wait(s, 10000));
+        const double ms = ms_since(t0);
+        std::printf("mysql session: cancel of %.20s took %.1f ms in total\n", sql, ms);
+        CHECK(store.load_state() == LoadState::Cancelled && ms < 2000);
+        CHECK(s.summary().tx == TxState::Open && !s.summary().connection_lost);
+        CHECK(sess_run(s, "SELECT v FROM rova_session_t WHERE id = 2", &store));
+        CHECK(store.load_state() == LoadState::Done && first_cell_is(store, "7") && s.summary().tx == TxState::Open);
+    }
+    CHECK(sess_run(s, "ROLLBACK", &store));
+    CHECK(s.summary().tx == TxState::Idle);
+    CHECK(sess_run(s, "SELECT count(*) FROM rova_session_t WHERE id = 2", &store));
+    CHECK(first_cell_is(store, "0"));
+
+    CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store));
+    char id_before[32] = {};
+    CHECK(store.cell(0, 0).text.len < sizeof id_before);
+    std::memcpy(id_before, store.cell(0, 0).text.ptr, store.cell(0, 0).text.len);
+    CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store) && first_cell_is(store, id_before));
+
+    // A mid-stream error leaves the session usable; a server side KILL is reported as a lost connection and the
+    // next run reconnects without retrying.
+    {
+        static const char kDigit[] =
+            "(SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 "
+            "UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
+        char sql[1024];
+        std::snprintf(sql, sizeof sql,
+                      "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n AS v, JSON_EXTRACT(IF(a.n + 10 * b.n + 100 * c.n + "
+                      "1000 * d.n < 6000, '{\"a\": 1}', 'oops'), '$.a') AS j FROM %s a, %s b, %s c, %s d",
+                      kDigit, kDigit, kDigit, kDigit);
+        CHECK(sess_run(s, sql, &store));
+        CHECK(store.load_state() == LoadState::Failed && store.rows_appended() > 0);
+        CHECK(std::strstr(store.status_message().ptr, "Invalid JSON") != nullptr);
+        CHECK(s.summary().tx == TxState::Idle && !s.summary().connection_lost);
+        CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store) && first_cell_is(store, id_before));
+
+        MysqlSource killer;
+        TableStore killed;
+        char kill_sql[64];
+        std::snprintf(kill_sql, sizeof kill_sql, "KILL %s", id_before);
+        CHECK(run_mysql(killer, url, kill_sql, &killed));
+        CHECK(killed.load_state() == LoadState::Done);
+        CHECK(sess_run(s, "SELECT 1", &store));
+        CHECK(store.load_state() == LoadState::Failed && s.summary().connection_lost &&
+              s.summary().tx == TxState::Unknown);
+        CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store) && store.load_state() == LoadState::Done);
+        CHECK(!first_cell_is(store, id_before) && !s.summary().connection_lost && s.summary().tx == TxState::Idle);
+        killed.release();
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(s.run_async(StrView{"SELECT SLEEP(5)", 15}, &store));
+    usleep(200000);
+    s.close();
+    const double close_ms = ms_since(t0) - 200.0;
+    std::printf("mysql session: close during SLEEP took %.1f ms\n", close_ms);
+    CHECK(close_ms < 1000 && !s.running() && !s.is_open());
+    CHECK(!s.run_async(StrView{"SELECT 1", 8}, &store));
+    CHECK(s.open(url));
+    CHECK(sess_run(s, "SELECT 1", &store) && store.load_state() == LoadState::Done);
+    CHECK(s.running() == false);
+    s.close();
+    store.release();
+}
+
 template <typename Unit>
 static uint32_t split(const Unit* text, SqlDialect dialect, SqlRange* out, uint32_t cap) {
     uint32_t len = 0;
@@ -1113,13 +1475,16 @@ int main() {
     test_materialized();
     test_sqlite();
     test_sqlite_internal_tables();
+    test_sqlite_session();
     test_pg_cancel_during_connect();
     test_pg();
+    test_pg_session();
     test_mysql_url();
     test_connection_url();
     test_sql_lexer();
     test_mysql_cancel_during_connect();
     test_mysql();
+    test_mysql_session();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

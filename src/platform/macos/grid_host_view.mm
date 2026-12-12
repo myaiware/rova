@@ -318,11 +318,56 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     if (!session.close_tab(index)) {
         return;
     }
+    [self forgetClosedQuery:number];
+    [self syncWorkspace];
+}
+
+- (void)forgetClosedQuery:(uint32_t)number {
     [_editor forgetQuery:number];
     if (number == _shownQuery) {
         _shownQuery = 0;
     }
-    [self syncWorkspace];
+}
+
+- (void)requestCloseQueryAtIndex:(uint32_t)index {
+    Session& session = app().session;
+    if (!session.has_open_transaction(index)) {
+        [self closeQueryAtIndex:index];
+        return;
+    }
+    if (self.window.attachedSheet) {
+        return;
+    }
+    // Commit needs the tab idle; a running or failed transaction can only roll back.
+    bool can_commit = !session.transaction_failed(index) && !session.query_running(index);
+    uint32_t number = session.query_number(index);
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Query %u has an open transaction", number];
+    alert.informativeText = can_commit ? @"Commit it before the tab closes, or roll it back."
+                                       : @"Closing the tab rolls it back.";
+    if (can_commit) {
+        [alert addButtonWithTitle:@"Commit and Close"].identifier = @"query.close.commit";
+    }
+    [alert addButtonWithTitle:@"Roll Back and Close"].identifier = @"query.close.rollback";
+    [alert addButtonWithTitle:@"Cancel"].identifier = @"query.close.cancel";
+    alert.window.identifier = @"query.close.alert";
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      Session& s = app().session;
+                      uint32_t at = index;
+                      if (s.query_number(at) != number) {
+                          return;
+                      }
+                      NSModalResponse rollback = can_commit ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn;
+                      if (can_commit && response == NSAlertFirstButtonReturn) {
+                          if (!s.commit_and_close(at)) {
+                              s.set_query_note(at, "Could not commit, the tab stays open");
+                          }
+                          [self wake];
+                      } else if (response == rollback) {
+                          [self closeQueryAtIndex:at];
+                      }
+                  }];
 }
 
 #pragma mark Frame loop
@@ -346,6 +391,15 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
             [self syncWorkspace];
         }
         bool changed = session.refresh();
+        uint32_t closed = 0;
+        bool any_closed = false;
+        while (session.take_closed_query(&closed)) {
+            [self forgetClosedQuery:closed];
+            any_closed = true;
+        }
+        if (any_closed) {
+            [self syncWorkspace];
+        }
         GridView& grid = session.active_grid();
         if (changed) {
             grid.mark_dirty();
@@ -617,7 +671,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
             [self syncWorkspace];
             return;
         case ChromeHitKind::CloseTab:
-            [self closeQueryAtIndex:session.tab_at(hit.tab)];
+            [self requestCloseQueryAtIndex:session.tab_at(hit.tab)];
             return;
         case ChromeHitKind::AddTab:
             [NSApp sendAction:@selector(newQuery:) to:nil from:self];
@@ -675,7 +729,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     Session& session = app().session;
     ChromeHit hit = session.chrome_view().hit_test(static_cast<float>(point.x), static_cast<float>(point.y));
     if (hit.kind == ChromeHitKind::Tab || hit.kind == ChromeHitKind::CloseTab) {
-        [self closeQueryAtIndex:session.tab_at(hit.tab)];
+        [self requestCloseQueryAtIndex:session.tab_at(hit.tab)];
     }
 }
 
