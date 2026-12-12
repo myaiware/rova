@@ -4,6 +4,7 @@
 #include "db/mysql_source.hpp"
 #include "db/pg_source.hpp"
 #include "db/sqlite_source.hpp"
+#include "render/chrome_view.hpp"
 #include "render/grid_view.hpp"
 
 #include <cstdint>
@@ -42,7 +43,14 @@ public:
     bool refresh();
     bool busy() const;
 
-    GridChrome chrome();
+    // The whole content view; each grid gets the results area of its tab.
+    void set_window(const GridViewport& window);
+    WorkspaceLayout layout() const;
+    WorkspaceChrome workspace_chrome();
+    ChromeView& chrome_view() { return chrome_view_; }
+    // The tab drawn at a position of the tab bar.
+    uint32_t tab_at(uint32_t position) const;
+
     Tab& tab(uint32_t index) { return tabs_[index]; }
     Tab& active_tab() { return tabs_[active_]; }
     GridView& active_grid() { return tabs_[active_].grid; }
@@ -59,7 +67,6 @@ public:
     void set_server_label(const char* label);
     StrView server_label() const;
 
-    void set_viewport_all(const GridViewport& viewport);
     void set_char_width_all(float advance_pt);
 
     bool prompt_active() const { return prompt_active_; }
@@ -90,9 +97,10 @@ private:
     char server_label_[128] = {};
     char error_[512] = {};
 
+    ChromeView chrome_view_;
     char labels_[kTabCount][320] = {};
     char status_[512] = {};
-    ChromeTab chrome_tabs_[kTabCount] = {};
+    WorkspaceTab chrome_tabs_[kTabCount] = {};
     uint32_t status_len_ = 0;
     uint32_t label_len_[kTabCount] = {};
 

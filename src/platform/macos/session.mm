@@ -68,10 +68,20 @@ void Session::stop_loaders() {
     mysql_.cancel_and_wait();
 }
 
-void Session::set_viewport_all(const GridViewport& viewport) {
+void Session::set_window(const GridViewport& window) {
+    chrome_view_.set_viewport(window);
+    GridViewport results = chrome_view_.results_viewport(chrome_view_.layout(false, 0));
     for (Tab& t : tabs_) {
-        t.grid.set_viewport(viewport);
+        t.grid.set_viewport(results);
     }
+}
+
+WorkspaceLayout Session::layout() const {
+    return chrome_view_.layout(false, 0);
+}
+
+uint32_t Session::tab_at(uint32_t position) const {
+    return position < visible_tab_count() ? position : active_;
 }
 
 void Session::set_char_width_all(float advance_pt) {
@@ -365,12 +375,12 @@ bool Session::refresh() {
     return changed || text_changed;
 }
 
-GridChrome Session::chrome() {
+WorkspaceChrome Session::workspace_chrome() {
     uint32_t n = visible_tab_count();
     for (uint32_t i = 0; i < n; i++) {
-        chrome_tabs_[i] = ChromeTab{StrView{labels_[i], label_len_[i]}, i == active_};
+        chrome_tabs_[i] = WorkspaceTab{StrView{labels_[i], label_len_[i]}, i == active_, false, false};
     }
-    return GridChrome{chrome_tabs_, n, StrView{status_, status_len_}};
+    return WorkspaceChrome{chrome_tabs_, n, false, StrView{status_, status_len_}, StrView{nullptr, 0}};
 }
 
 void Session::prompt_open() {

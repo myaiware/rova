@@ -243,7 +243,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     GridViewport viewport = {static_cast<float>(bounds.width), static_cast<float>(bounds.height),
                              static_cast<float>(scale),        static_cast<float>(top),
                              static_cast<float>(left),         kHudWidthPt + 16};
-    a.session.set_viewport_all(viewport);
+    a.session.set_window(viewport);
     a.session.active_grid().mark_dirty();
     [self wake];
     if (hud_resized) {
@@ -536,17 +536,24 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
 - (void)mouseDown:(NSEvent*)event {
     [self.window makeFirstResponder:self];
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    float x = static_cast<float>(point.x);
+    float y = static_cast<float>(point.y);
     Session& session = app().session;
-    GridView& grid = session.active_grid();
-    int32_t tab = grid.hit_test_tab(static_cast<float>(point.x), static_cast<float>(point.y));
-    if (tab >= 0) {
-        session.select_tab(static_cast<uint32_t>(tab));
+    ChromeHit hit = session.chrome_view().hit_test(x, y);
+    if (hit.kind == ChromeHitKind::Tab) {
+        session.select_tab(session.tab_at(hit.tab));
         [self wake];
         return;
     }
+    WorkspaceLayout layout = session.layout();
+    if (hit.kind == ChromeHitKind::None && y < layout.tab_bar.h) {
+        [self.window performWindowDragWithEvent:event];
+        return;
+    }
+    GridView& grid = session.active_grid();
     uint64_t row;
     uint32_t col;
-    if (grid.hit_test_cell(static_cast<float>(point.x), static_cast<float>(point.y), &row, &col)) {
+    if (grid.hit_test_cell(x - layout.results.x, y - layout.results.y, &row, &col)) {
         grid.set_cursor(row, col);
         [self wake];
     }

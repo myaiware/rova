@@ -2,6 +2,7 @@
 
 #include "render/hud.hpp"
 
+#include <cmath>
 #include <cstring>
 
 namespace rova {
@@ -26,9 +27,17 @@ bool render_grid_frame(MetalRenderer& renderer, Session& session, id<MTLTexture>
     if (!renderer.begin_pass(&slot)) {
         return false;
     }
-    GridChrome chrome = session.chrome();
+    GlyphAtlas& atlas = renderer.atlas();
+    ChromeView& chrome = session.chrome_view();
+    WorkspaceLayout layout = session.layout();
     GridView& grid = session.active_grid();
-    uint32_t quads = grid.build(renderer.atlas(), chrome, slot.quads, slot.capacity);
+    // One pass: the grid at the results origin, then the chrome over anything the grid drew past it.
+    const GridChrome no_chrome = {nullptr, 0, {nullptr, 0}};
+    constexpr uint32_t kChromeQuads = 1024;
+    uint32_t quads = grid.build(atlas, no_chrome, slot.quads, slot.capacity - kChromeQuads);
+    const float scale = chrome.viewport().scale;
+    offset_quads(slot.quads, quads, std::round(layout.results.x * scale), std::round(layout.results.y * scale));
+    quads += chrome.build(atlas, session.workspace_chrome(), layout, slot.quads + quads, slot.capacity - quads);
     const float viewport[4] = {0, 0, static_cast<float>(width_px), static_cast<float>(height_px)};
     bool ok = renderer.end_pass(slot, quads, make_target(texture, drawable, viewport, true, wait));
     grid.clear_dirty();
