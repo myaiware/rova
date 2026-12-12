@@ -687,11 +687,25 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     }
 }
 
-- (void)keyDown:(NSEvent*)event {
+- (BOOL)stepTabForEvent:(NSEvent*)event {
     NSEventModifierFlags flags = event.modifierFlags;
-    if (event.keyCode == 48 && (flags & NSEventModifierFlagControl)) {
-        [NSApp sendAction:(flags & NSEventModifierFlagShift) ? @selector(previousTab:) : @selector(nextTab:) to:nil
-                     from:self];
+    if (event.keyCode != 48 || !(flags & NSEventModifierFlagControl)) {
+        return NO;
+    }
+    [NSApp sendAction:(flags & NSEventModifierFlagShift) ? @selector(previousTab:) : @selector(nextTab:) to:nil from:self];
+    return YES;
+}
+
+// NSWindow sendEvent: never passed ⌃⇧⇥ to keyDown: here, so take it as a key equivalent.
+- (BOOL)performKeyEquivalent:(NSEvent*)event {
+    if (self.window.firstResponder == self && [self stepTabForEvent:event]) {
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+
+- (void)keyDown:(NSEvent*)event {
+    if ([self stepTabForEvent:event]) {
         return;
     }
     if (event.modifierFlags & NSEventModifierFlagCommand) {
