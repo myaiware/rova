@@ -32,6 +32,9 @@ constexpr NSInteger kTagStop = 15;
 constexpr NSInteger kTagClose = 16;
 constexpr NSInteger kTagNextTab = 17;
 constexpr NSInteger kTagPreviousTab = 18;
+constexpr NSInteger kTagBegin = 19;
+constexpr NSInteger kTagCommit = 20;
+constexpr NSInteger kTagRollback = 21;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -57,6 +60,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     RovaConnectionsSheet* _connections;
     RovaSqlSheet* _sqlSheet;
     bool _launched;
+    NSTimer* _quitCommit;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender { return YES; }
@@ -108,6 +112,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
     _view = [[RovaGridView alloc] initWithFrame:content];
     _window.contentView = _view;
+    _window.delegate = self;
     [_window makeFirstResponder:_view];
 
     _launched = true;
@@ -191,6 +196,10 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_item(query, @"Run Query", @selector(runQuery:), @"r", NSEventModifierFlagCommand, self, kTagRun);
     add_item(query, @"Stop Query", @selector(stopQuery:), @".", NSEventModifierFlagCommand, self, kTagStop);
     [query addItem:[NSMenuItem separatorItem]];
+    add_item(query, @"Begin Transaction", @selector(beginTransaction:), @"", 0, self, kTagBegin);
+    add_item(query, @"Commit", @selector(commitTransaction:), @"", 0, self, kTagCommit);
+    add_item(query, @"Rollback", @selector(rollbackTransaction:), @"", 0, self, kTagRollback);
+    [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Benchmark: 10,000,000 Rows", @selector(showBenchmark:), @"1", NSEventModifierFlagCommand, self, kTagBenchmark);
     add_item(query, @"Database Table", @selector(showDatabase:), @"2", NSEventModifierFlagCommand, self, kTagDatabase);
     add_item(query, @"Next Table", @selector(nextTable:), @"]", NSEventModifierFlagCommand, self, kTagNext);
@@ -258,6 +267,14 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return has_db && session.active() == kDatabaseTab;
         case kTagStop:
             return session.query_running(session.active());
+        case kTagBegin:
+            return session.is_query_tab(session.active()) && !session.query_running(session.active()) &&
+                   !session.has_open_transaction(session.active());
+        case kTagCommit:
+            return !session.query_running(session.active()) && session.has_open_transaction(session.active()) &&
+                   !session.transaction_failed(session.active());
+        case kTagRollback:
+            return !session.query_running(session.active()) && session.has_open_transaction(session.active());
         case kTagNewQuery:
             return session.can_open_query_tab();
         case kTagClose:
@@ -429,13 +446,93 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [_view wake];
 }
 
+- (void)runTransactionCommand:(TxCommand)command {
+    Session& session = app().session;
+    session.run_transaction_command(session.active(), command);
+    [_view wake];
+}
+
+- (void)beginTransaction:(id)sender {
+    [self runTransactionCommand:TxCommand::Begin];
+}
+
+- (void)commitTransaction:(id)sender {
+    [self runTransactionCommand:TxCommand::Commit];
+}
+
+- (void)rollbackTransaction:(id)sender {
+    [self runTransactionCommand:TxCommand::Rollback];
+}
+
+// Closing the window quits, so open transactions get the quit question while the window can still stay.
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    if (sender == _window && app().session.open_transaction_count() > 0) {
+        [NSApp terminate:sender];
+        return NO;
+    }
+    return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+    Session& session = app().session;
+    uint32_t open = session.open_transaction_count();
+    if (open == 0) {
+        return NSTerminateNow;
+    }
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = open == 1 ? @"A query tab has an open transaction"
+                                  : [NSString stringWithFormat:@"%u query tabs have open transactions", open];
+    alert.informativeText = @"Commit before Rova quits, or roll back.";
+    [alert addButtonWithTitle:@"Commit and Quit"];
+    [alert addButtonWithTitle:@"Roll Back and Quit"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSModalResponse response = [alert runModal];
+    if (response == NSAlertSecondButtonReturn) {
+        return NSTerminateNow;
+    }
+    if (response != NSAlertFirstButtonReturn) {
+        return NSTerminateCancel;
+    }
+    if (!session.commit_all()) {
+        [self reportError:"Stop the running queries first, then quit again." title:@"Could not commit"];
+        return NSTerminateCancel;
+    }
+    // NSTerminateLater runs the loop in the modal panel mode, which the common modes include.
+    _quitCommit = [NSTimer timerWithTimeInterval:0.05 target:self selector:@selector(checkQuitCommit:) userInfo:nil
+                                         repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:_quitCommit forMode:NSRunLoopCommonModes];
+    return NSTerminateLater;
+}
+
+- (void)checkQuitCommit:(NSTimer*)timer {
+    Session& session = app().session;
+    uint32_t failed = 0;
+    CommitState state = session.commit_state(&failed);
+    if (state == CommitState::Running) {
+        return;
+    }
+    [_quitCommit invalidate];
+    _quitCommit = nil;
+    if (state != CommitState::Failed) {
+        [NSApp replyToApplicationShouldTerminate:YES];
+        return;
+    }
+    [NSApp replyToApplicationShouldTerminate:NO];
+    session.select_tab(failed);
+    [_view syncWorkspace];
+    StrView why = session.tab(failed).store.status_message();
+    NSString* text = why.len ? [[NSString alloc] initWithBytes:why.ptr length:why.len encoding:NSUTF8StringEncoding] : nil;
+    [self reportError:(text ?: @"The transaction is still open.").UTF8String
+                title:[NSString stringWithFormat:@"Could not commit Query %u", session.query_number(failed)]];
+}
+
 - (void)closeTabOrWindow:(id)sender {
     Session& session = app().session;
     NSWindow* key = NSApp.keyWindow;
     if (key && key != _window) {
         [key performClose:sender];
     } else if (session.is_query_tab(session.active())) {
-        [_view closeQueryAtIndex:session.active()];
+        [_view requestCloseQueryAtIndex:session.active()];
     } else {
         [_window performClose:sender];
     }

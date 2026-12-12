@@ -15,6 +15,7 @@ namespace {
 
 constexpr uint32_t kLabelCap = 320;
 constexpr uint32_t kStatusCap = 512;
+constexpr uint32_t kPlaceholderCap = 256;
 
 struct Buf {
     char* data;
@@ -46,6 +47,21 @@ struct Buf {
 constexpr const char kSep[] = " \xC2\xB7 ";
 constexpr const char kRunHint[] = "\xE2\x8C\x98R or \xE2\x8C\x98\xE2\x86\xA9 runs the statement at the cursor, or the selection";
 
+StrView first_line(StrView text) {
+    uint32_t n = 0;
+    while (n < text.len && text.ptr[n] != '\n' && text.ptr[n] != '\r') {
+        n++;
+    }
+    return {text.ptr, n};
+}
+
+bool open_or_failed(TxState tx) { return tx == TxState::Open || tx == TxState::Failed; }
+
+bool ends_transaction(const char* tag) {
+    return strcmp(tag, "COMMIT") == 0 || strcmp(tag, "END") == 0 || strcmp(tag, "ROLLBACK") == 0 ||
+           strcmp(tag, "ABORT") == 0;
+}
+
 // Copies at most cap - 1 bytes and backs off to a character boundary so the copy stays valid UTF-8.
 void copy_utf8(char* out, uint32_t cap, const char* text, size_t len) {
     if (len >= cap) {
@@ -67,6 +83,8 @@ struct Session::Text {
     uint32_t label_len[kTabCount];
     char status[kStatusCap];
     uint32_t status_len;
+    char placeholder[kPlaceholderCap];
+    uint32_t placeholder_len;
 };
 
 void Session::set_error(StrView message) {
@@ -143,7 +161,7 @@ uint32_t Session::tab_at(uint32_t position) const {
 }
 
 bool Session::shows_grid() const {
-    return !is_query_tab(active_) || query(active_).ran;
+    return !is_query_tab(active_) || placeholder_len_ == 0;
 }
 
 void Session::set_char_width_all(float advance_pt) {
@@ -332,6 +350,12 @@ int32_t Session::open_query_tab() {
         label = source_.file_name();
     } else {
         snprintf(q.url, sizeof(q.url), "%s", server_url_);
+        bool opened = kind_ == DbKind::Mysql ? q.mysql.open(q.url) : q.pg.open(q.url);
+        if (!opened) {
+            set_error(kind_ == DbKind::Mysql ? q.mysql.error() : q.pg.error());
+            memset_s(q.url, sizeof(q.url), 0, sizeof(q.url));
+            return -1;
+        }
         if (label.len == 0) {
             label = kind_ == DbKind::Mysql ? StrView{"MySQL", 5} : StrView{"PostgreSQL", 10};
         }
@@ -340,6 +364,9 @@ int32_t Session::open_query_tab() {
     q.kind = kind_;
     q.number = ++next_query_number_;
     q.ran = false;
+    q.tx_before = TxState::Unknown;
+    q.close_when_done = false;
+    q.quit_commit = false;
     q.started_ns = 0;
     q.finished_ns = 0;
     q.note[0] = 0;
@@ -363,16 +390,21 @@ bool Session::run_query(uint32_t index, StrView sql) {
         set_query_note(index, "Enter a query");
         return false;
     }
+    if (running_of(q)) {
+        set_query_note(index, "A query is running, \xE2\x8C\x98. stops it");
+        return false;
+    }
+    const TxState before = q.ran ? summary_of(q).tx : TxState::Unknown;
     bool ok = false;
     StrView why = {nullptr, 0};
     if (q.kind == DbKind::Sqlite) {
-        ok = q.sqlite.load_sql_async(sql, &t.store);
+        ok = q.sqlite.run_async(sql, &t.store);
         why = q.sqlite.error();
     } else if (q.kind == DbKind::Postgres) {
-        ok = q.pg.query_async(q.url, sql, &t.store);
+        ok = q.pg.run_async(sql, &t.store);
         why = q.pg.error();
     } else if (q.kind == DbKind::Mysql) {
-        ok = q.mysql.query_async(q.url, sql, &t.store);
+        ok = q.mysql.run_async(sql, &t.store);
         why = q.mysql.error();
     }
     if (!ok) {
@@ -381,6 +413,7 @@ bool Session::run_query(uint32_t index, StrView sql) {
     }
     t.grid.attach(&t.store);
     q.ran = true;
+    q.tx_before = before;
     q.started_ns = monotonic_ns();
     q.finished_ns = 0;
     q.note[0] = 0;
@@ -392,9 +425,9 @@ void Session::stop_query(uint32_t index) {
         return;
     }
     QueryTab& q = query(index);
-    q.sqlite.cancel_and_wait();
-    q.pg.cancel_and_wait();
-    q.mysql.cancel_and_wait();
+    q.sqlite.cancel();
+    q.pg.cancel();
+    q.mysql.cancel();
     tabs_[index].grid.mark_dirty();
 }
 
@@ -402,12 +435,16 @@ bool Session::close_tab(uint32_t index) {
     if (!is_query_tab(index)) {
         return false;
     }
-    stop_query(index);
     QueryTab& q = query(index);
     q.sqlite.close();
+    q.pg.close();
+    q.mysql.close();
     memset_s(q.url, sizeof(q.url), 0, sizeof(q.url));
     q.kind = DbKind::None;
     q.ran = false;
+    q.tx_before = TxState::Unknown;
+    q.close_when_done = false;
+    q.quit_commit = false;
     q.label[0] = 0;
     q.note[0] = 0;
     Tab& t = tabs_[index];
@@ -439,8 +476,124 @@ bool Session::query_running(uint32_t index) const {
     if (!is_query_tab(index)) {
         return false;
     }
+    return running_of(query(index));
+}
+
+const RunSummary& Session::summary_of(const QueryTab& q) {
+    return q.kind == DbKind::Mysql ? q.mysql.summary() : q.kind == DbKind::Postgres ? q.pg.summary() : q.sqlite.summary();
+}
+
+bool Session::running_of(const QueryTab& q) {
+    return q.kind == DbKind::Mysql ? q.mysql.running() : q.kind == DbKind::Postgres ? q.pg.running() : q.sqlite.running();
+}
+
+bool Session::run_transaction_command(uint32_t index, TxCommand command) {
+    static constexpr char kBegin[] = "BEGIN";
+    static constexpr char kCommit[] = "COMMIT";
+    static constexpr char kRollback[] = "ROLLBACK";
+    StrView sql = command == TxCommand::Begin    ? StrView{kBegin, sizeof(kBegin) - 1}
+                  : command == TxCommand::Commit ? StrView{kCommit, sizeof(kCommit) - 1}
+                                                 : StrView{kRollback, sizeof(kRollback) - 1};
+    return run_query(index, sql);
+}
+
+// While a statement runs, the state it started from stands in for the one it will end in.
+bool Session::has_open_transaction(uint32_t index) const {
+    if (!is_query_tab(index) || !query(index).ran) {
+        return false;
+    }
     const QueryTab& q = query(index);
-    return q.sqlite.loading() || q.pg.loading() || q.mysql.loading();
+    return open_or_failed(running_of(q) ? q.tx_before : summary_of(q).tx);
+}
+
+bool Session::transaction_failed(uint32_t index) const {
+    if (!is_query_tab(index) || !query(index).ran) {
+        return false;
+    }
+    const QueryTab& q = query(index);
+    return (running_of(q) ? q.tx_before : summary_of(q).tx) == TxState::Failed;
+}
+
+uint32_t Session::open_transaction_count() const {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        n += has_open_transaction(query_order_[i]) ? 1 : 0;
+    }
+    return n;
+}
+
+bool Session::commit_and_close(uint32_t index) {
+    if (!run_transaction_command(index, TxCommand::Commit)) {
+        return false;
+    }
+    query(index).close_when_done = true;
+    return true;
+}
+
+bool Session::take_closed_query(uint32_t* number) {
+    if (closed_count_ == 0) {
+        return false;
+    }
+    *number = closed_numbers_[--closed_count_];
+    return true;
+}
+
+bool Session::commit_all() {
+    for (uint32_t i = 0; i < query_count_; i++) {
+        if (has_open_transaction(query_order_[i]) && running_of(query(query_order_[i]))) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < query_count_; i++) {
+        uint32_t index = query_order_[i];
+        QueryTab& q = query(index);
+        q.quit_commit = false;
+        if (has_open_transaction(index) && !running_of(q) && run_transaction_command(index, TxCommand::Commit)) {
+            q.quit_commit = true;
+        }
+    }
+    return true;
+}
+
+CommitState Session::commit_state(uint32_t* failed_index) const {
+    CommitState state = CommitState::None;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        uint32_t index = query_order_[i];
+        const QueryTab& q = query(index);
+        if (!q.quit_commit) {
+            continue;
+        }
+        if (running_of(q)) {
+            return CommitState::Running;
+        }
+        if (summary_of(q).tx != TxState::Idle || tabs_[index].store.load_state() != LoadState::Done) {
+            *failed_index = index;
+            return CommitState::Failed;
+        }
+        state = CommitState::Done;
+    }
+    return state;
+}
+
+void Session::close_finished_commits() {
+    for (uint32_t i = 0; i < query_count_;) {
+        uint32_t index = query_order_[i];
+        QueryTab& q = query(index);
+        if (!q.close_when_done || running_of(q)) {
+            i++;
+            continue;
+        }
+        q.close_when_done = false;
+        if (summary_of(q).tx != TxState::Idle || tabs_[index].store.load_state() != LoadState::Done) {
+            i++;
+            continue;
+        }
+        uint32_t number = q.number;
+        close_tab(index);
+        if (closed_count_ < kMaxQueryTabs) {
+            closed_numbers_[closed_count_++] = number;
+        }
+    }
 }
 
 uint32_t Session::query_number(uint32_t index) const {
@@ -555,6 +708,8 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
 
     Buf s{out->status, kStatusCap, 0};
     s.data[0] = 0;
+    out->placeholder[0] = 0;
+    out->placeholder_len = 0;
     if (prompt_active_) {
         s.str("Go to row: ");
         s.bytes(prompt_, prompt_len_);
@@ -571,6 +726,7 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
     } else if (is_query_tab(active_)) {
         const QueryTab& q = query(active_);
         const TableStore& store = tabs_[active_].store;
+        const bool command = store.schema_ready() && store.column_count() == 0;
         s.str(q.label);
         LoadState state = store.load_state();
         if (q.note[0]) {
@@ -589,9 +745,17 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
                 s.str(" rows");
             }
         } else {
+            const RunSummary& r = summary_of(q);
             s.str(kSep);
             if (state == LoadState::Failed) {
-                s.view(store.status_message());
+                s.view(first_line(store.status_message()));
+            } else if (command && state == LoadState::Done) {
+                s.str(r.tag[0] ? r.tag : "Done");
+                if (r.affected_rows >= 0) {
+                    s.str(kSep);
+                    s.u64(static_cast<uint64_t>(r.affected_rows));
+                    s.str(r.affected_rows == 1 ? " row affected" : " rows affected");
+                }
             } else {
                 s.u64(store.row_count());
                 s.str(store.row_count() == 1 ? " row" : " rows");
@@ -603,7 +767,44 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
             }
             s.str(kSep);
             s.seconds(q.finished_ns - q.started_ns, 2);
+            // MySQL commits an open transaction on DDL; the other engines end one early only by rolling it back.
+            if (r.connection_lost) {
+                s.str(open_or_failed(q.tx_before) ? " \xC2\xB7 connection lost, transaction rolled back"
+                                                  : " \xC2\xB7 connection lost");
+            } else if (open_or_failed(q.tx_before) && r.tx == TxState::Idle && !ends_transaction(r.tag)) {
+                s.str(q.kind == DbKind::Mysql && state == LoadState::Done ? " \xC2\xB7 transaction committed"
+                                                                          : " \xC2\xB7 transaction rolled back");
+            }
+            if (r.tx == TxState::Open) {
+                s.str(" \xC2\xB7 in transaction");
+            } else if (r.tx == TxState::Failed) {
+                s.str(" \xC2\xB7 transaction failed, roll back");
+            }
         }
+
+        Buf p{out->placeholder, kPlaceholderCap, 0};
+        if (!q.ran) {
+            p.str(kRunHint);
+        } else if (!store.schema_ready() || command) {
+            if (q.finished_ns == 0) {
+                p.str("Running\xE2\x80\xA6  \xE2\x8C\x98. stops it");
+            } else if (state == LoadState::Failed) {
+                p.view(first_line(store.status_message()));
+            } else if (state == LoadState::Cancelled) {
+                p.str("Stopped");
+            } else {
+                const RunSummary& r = summary_of(q);
+                p.str(r.tag[0] ? r.tag : "Statement");
+                if (r.affected_rows >= 0) {
+                    p.str(kSep);
+                    p.u64(static_cast<uint64_t>(r.affected_rows));
+                    p.str(r.affected_rows == 1 ? " row affected" : " rows affected");
+                } else {
+                    p.str(" done");
+                }
+            }
+        }
+        out->placeholder_len = p.len;
     } else {
         const TableStore& store = tabs_[kDatabaseTab].store;
         if (kind_ == DbKind::Sqlite) {
@@ -635,18 +836,23 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
 }
 
 bool Session::refresh() {
-    bool changed = tabs_[active_].grid.sync();
+    uint32_t active_before = active_;
+    close_finished_commits();
+    bool changed = tabs_[active_].grid.sync() || active_ != active_before;
     uint64_t now = monotonic_ns();
     for (uint32_t i = 0; i < query_count_; i++) {
         uint32_t index = query_order_[i];
         QueryTab& q = query(index);
         if (q.ran && q.finished_ns == 0 && !query_running(index)) {
             q.finished_ns = now;
+            q.note[0] = 0;
         }
     }
     Text next;
     build_text(&next, now);
-    bool text_changed = next.status_len != status_len_ || memcmp(next.status, status_, next.status_len) != 0;
+    bool text_changed = next.status_len != status_len_ || memcmp(next.status, status_, next.status_len) != 0 ||
+                        next.placeholder_len != placeholder_len_ ||
+                        memcmp(next.placeholder, placeholder_, next.placeholder_len) != 0;
     for (uint32_t i = 0; i < kTabCount && !text_changed; i++) {
         text_changed = next.label_len[i] != label_len_[i] || memcmp(next.labels[i], labels_[i], next.label_len[i]) != 0;
     }
@@ -655,6 +861,8 @@ bool Session::refresh() {
         memcpy(label_len_, next.label_len, sizeof(label_len_));
         memcpy(status_, next.status, next.status_len + 1);
         status_len_ = next.status_len;
+        memcpy(placeholder_, next.placeholder, next.placeholder_len + 1);
+        placeholder_len_ = next.placeholder_len;
     }
     return changed || text_changed;
 }
@@ -669,8 +877,8 @@ WorkspaceChrome Session::workspace_chrome() {
                                        query_tab && query_running(index)};
     }
     StrView placeholder = {nullptr, 0};
-    if (is_query_tab(active_) && !query(active_).ran) {
-        placeholder = StrView{kRunHint, sizeof(kRunHint) - 1};
+    if (is_query_tab(active_)) {
+        placeholder = StrView{placeholder_, placeholder_len_};
     }
     return WorkspaceChrome{chrome_tabs_, n, can_open_query_tab(), StrView{status_, status_len_}, placeholder};
 }
