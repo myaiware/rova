@@ -2,6 +2,7 @@
 #include "core/table_store.hpp"
 #include "core/text.h"
 #include "db/connection_url.hpp"
+#include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
 #include "db/pg_session.hpp"
 #include "db/pg_source.hpp"
@@ -1233,6 +1234,143 @@ static void test_mysql() {
     store.release();
 }
 
+static bool sess_wait(MysqlSession& s, int max_ms) {
+    for (int i = 0; i < max_ms && s.running(); i++) {
+        usleep(1000);
+    }
+    return !s.running();
+}
+
+static bool sess_run(MysqlSession& s, const char* sql, TableStore* store) {
+    return s.run_async(StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, store) && sess_wait(s, 30000);
+}
+
+static double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static bool first_cell_is(TableStore& store, const char* want) {
+    return store.row_count() >= 1 && eq(store.cell(0, 0).text, want);
+}
+
+static void test_mysql_session() {
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!MysqlSession::available() || url == nullptr || *url == '\0') {
+        std::printf("mysql session: skipped\n");
+        return;
+    }
+    MysqlSession s;
+    TableStore store;
+    CHECK(!s.run_async(StrView{"SELECT 1", 8}, &store) && s.error().len > 0);
+    CHECK(!s.is_open());
+    CHECK(s.open(url) && s.is_open());
+    CHECK(!s.run_async(StrView{"", 0}, &store));
+
+    CHECK(sess_run(s, "CREATE TEMPORARY TABLE rova_session_t (id INT, v INT)", &store));
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(s.summary().tx == TxState::Idle && s.summary().affected_rows == 0 && !s.summary().connection_lost);
+    CHECK(std::strcmp(s.summary().tag, "CREATE") == 0);
+
+    CHECK(sess_run(s, "/* c */ -- x\n select count(*) from rova_session_t", &store));
+    CHECK(store.load_state() == LoadState::Done && first_cell_is(store, "0"));
+    CHECK(s.summary().affected_rows == -1 && std::strcmp(s.summary().tag, "SELECT") == 0);
+
+    CHECK(sess_run(s, "BEGIN", &store));
+    CHECK(s.summary().tx == TxState::Open);
+    CHECK(sess_run(s, "INSERT INTO rova_session_t VALUES (1, 5)", &store));
+    CHECK(s.summary().tx == TxState::Open && s.summary().affected_rows == 1);
+    CHECK(std::strcmp(s.summary().tag, "INSERT") == 0);
+    CHECK(sess_run(s, "ROLLBACK", &store));
+    CHECK(s.summary().tx == TxState::Idle);
+    CHECK(sess_run(s, "SELECT count(*) FROM rova_session_t", &store));
+    CHECK(first_cell_is(store, "0"));
+
+    CHECK(sess_run(s, "INSERT INTO rova_session_t VALUES (1, 5)", &store));
+    CHECK(sess_run(s, "UPDATE rova_session_t SET v = 5 WHERE id = 1", &store));
+    CHECK(store.load_state() == LoadState::Done && s.summary().affected_rows == 1);
+
+    CHECK(sess_run(s, "SELEC 1", &store));
+    CHECK(store.load_state() == LoadState::Failed && s.summary().tx == TxState::Idle && !s.summary().connection_lost);
+    CHECK(sess_run(s, "SELECT 1", &store) && store.load_state() == LoadState::Done);
+
+    CHECK(sess_run(s, "DELETE FROM rova_session_t", &store));
+    CHECK(sess_run(s, "BEGIN", &store));
+    CHECK(sess_run(s, "INSERT INTO rova_session_t VALUES (2, 7)", &store));
+    const char* cancelled[] = {
+        "SELECT SLEEP(5)",
+        "SELECT 1 FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c",
+    };
+    for (const char* sql : cancelled) {
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(s.run_async(StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+        usleep(200000);
+        CHECK(s.running());
+        s.cancel();
+        CHECK(sess_wait(s, 10000));
+        const double ms = ms_since(t0);
+        std::printf("mysql session: cancel of %.20s took %.1f ms in total\n", sql, ms);
+        CHECK(store.load_state() == LoadState::Cancelled && ms < 2000);
+        CHECK(s.summary().tx == TxState::Open && !s.summary().connection_lost);
+        CHECK(sess_run(s, "SELECT v FROM rova_session_t WHERE id = 2", &store));
+        CHECK(store.load_state() == LoadState::Done && first_cell_is(store, "7") && s.summary().tx == TxState::Open);
+    }
+    CHECK(sess_run(s, "ROLLBACK", &store));
+    CHECK(s.summary().tx == TxState::Idle);
+    CHECK(sess_run(s, "SELECT count(*) FROM rova_session_t WHERE id = 2", &store));
+    CHECK(first_cell_is(store, "0"));
+
+    CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store));
+    char id_before[32] = {};
+    CHECK(store.cell(0, 0).text.len < sizeof id_before);
+    std::memcpy(id_before, store.cell(0, 0).text.ptr, store.cell(0, 0).text.len);
+    CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store) && first_cell_is(store, id_before));
+
+    // A mid-stream error leaves the session usable; a server side KILL is reported as a lost connection and the
+    // next run reconnects without retrying.
+    {
+        static const char kDigit[] =
+            "(SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 "
+            "UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
+        char sql[1024];
+        std::snprintf(sql, sizeof sql,
+                      "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n AS v, JSON_EXTRACT(IF(a.n + 10 * b.n + 100 * c.n + "
+                      "1000 * d.n < 6000, '{\"a\": 1}', 'oops'), '$.a') AS j FROM %s a, %s b, %s c, %s d",
+                      kDigit, kDigit, kDigit, kDigit);
+        CHECK(sess_run(s, sql, &store));
+        CHECK(store.load_state() == LoadState::Failed && store.rows_appended() > 0);
+        CHECK(std::strstr(store.status_message().ptr, "Invalid JSON") != nullptr);
+        CHECK(s.summary().tx == TxState::Idle && !s.summary().connection_lost);
+        CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store) && first_cell_is(store, id_before));
+
+        MysqlSource killer;
+        TableStore killed;
+        char kill_sql[64];
+        std::snprintf(kill_sql, sizeof kill_sql, "KILL %s", id_before);
+        CHECK(run_mysql(killer, url, kill_sql, &killed));
+        CHECK(killed.load_state() == LoadState::Done);
+        CHECK(sess_run(s, "SELECT 1", &store));
+        CHECK(store.load_state() == LoadState::Failed && s.summary().connection_lost &&
+              s.summary().tx == TxState::Unknown);
+        CHECK(sess_run(s, "SELECT CONNECTION_ID()", &store) && store.load_state() == LoadState::Done);
+        CHECK(!first_cell_is(store, id_before) && !s.summary().connection_lost && s.summary().tx == TxState::Idle);
+        killed.release();
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(s.run_async(StrView{"SELECT SLEEP(5)", 15}, &store));
+    usleep(200000);
+    s.close();
+    const double close_ms = ms_since(t0) - 200.0;
+    std::printf("mysql session: close during SLEEP took %.1f ms\n", close_ms);
+    CHECK(close_ms < 1000 && !s.running() && !s.is_open());
+    CHECK(!s.run_async(StrView{"SELECT 1", 8}, &store));
+    CHECK(s.open(url));
+    CHECK(sess_run(s, "SELECT 1", &store) && store.load_state() == LoadState::Done);
+    CHECK(s.running() == false);
+    s.close();
+    store.release();
+}
+
 template <typename Unit>
 static uint32_t split(const Unit* text, SqlDialect dialect, SqlRange* out, uint32_t cap) {
     uint32_t len = 0;
@@ -1346,6 +1484,7 @@ int main() {
     test_sql_lexer();
     test_mysql_cancel_during_connect();
     test_mysql();
+    test_mysql_session();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
