@@ -4,6 +4,7 @@
 #import <Security/Security.h>
 #import <objc/message.h>
 #include <netinet/in.h>
+#include <sqlite3.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 
@@ -1389,6 +1390,7 @@ static void addTransactions(void) {
         expect([status containsString:@"INSERT \u00B7 1 row affected"] && [status containsString:@"in transaction"] &&
                    !rova::app().session.shows_grid(),
                [@"an INSERT reports its row and keeps the transaction: " stringByAppendingString:status]);
+        shoot(mainWindow(), @"12_transaction");
         gVars[@"tx tab"] = @(activeQueryNumber());
         return menuAction(@"File", @"Close Query");
     });
@@ -1570,6 +1572,184 @@ static void addQuery(void) {
     });
 }
 
+// Runs block from a default mode timer, so a modal alert it opens does not nest inside the harness pump.
+static void later(void (^block)(void)) {
+    [NSRunLoop.mainRunLoop addTimer:[NSTimer timerWithTimeInterval:0 repeats:NO block:^(NSTimer*) {
+                               block();
+                           }]
+                            forMode:NSDefaultRunLoopMode];
+}
+
+static void quitFromMenu(void) {
+    NSMenu* menu = [NSApp.mainMenu itemWithTitle:@"Rova"].submenu;
+    NSInteger index = [menu indexOfItemWithTitle:@"Quit Rova"];
+    NSMenuItem* item = index >= 0 ? [menu itemAtIndex:index] : nil;
+    expect([item.keyEquivalent isEqualToString:@"q"] && item.keyEquivalentModifierMask == NSEventModifierFlagCommand,
+           @"Quit Rova is ⌘Q");
+    later(^{
+        [menu performActionForItemAtIndex:index];
+    });
+}
+
+static BOOL showsText(NSView* root, NSString* text) {
+    if ([root isKindOfClass:[NSTextField class]] && [((NSTextField*)root).stringValue isEqualToString:text]) {
+        return YES;
+    }
+    for (NSView* child in root.subviews) {
+        if (showsText(child, text)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Waits about 2 s for the modal quit question, checks its text and buttons, then clicks answer.
+static Step answerQuit(NSString* message, NSString* info, NSArray<NSString*>* buttons, NSString* answer, NSString* what) {
+    return ^BOOL {
+        NSWindow* alert = NSApp.modalWindow;
+        if (!alert && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        BOOL ok = alert && showsText(alert.contentView, message) && showsText(alert.contentView, info);
+        for (NSString* title in @[ @"Commit and Quit", @"Roll Back and Quit", @"Cancel" ]) {
+            ok = ok && (buttonTitled(alert.contentView, title) != nil) == [buttons containsObject:title];
+        }
+        expect(ok, what);
+        if ([answer isEqualToString:@"Commit and Quit"]) {
+            gVars[@"quit armed"] = @YES;
+        }
+        [buttonTitled(alert.contentView, answer) performClick:nil];
+        return YES;
+    };
+}
+
+// Counts the rows Commit and Quit wrote, then deletes them so the shared file stays as the script made it.
+static int takeQuitRows(NSString* path) {
+    sqlite3* db = nullptr;
+    int rows = -1;
+    if (sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 2000);
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT count(*) FROM people WHERE name = 'Quit'", -1, &stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW) {
+            rows = sqlite3_column_int(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_exec(db, "DELETE FROM people WHERE name = 'Quit'", nullptr, nullptr, nullptr);
+    }
+    sqlite3_close(db);
+    return rows;
+}
+
+// Quitting or closing the window with open transactions asks first; with ROVA_TEST_PG_CONNINFO a failed
+// PostgreSQL transaction joins in, which can only roll back.
+static void addQuit(void) {
+    NSString* sqlitePath = @(getenv("ROVA_UI_SQLITE") ?: "");
+    const char* conninfo = getenv("ROVA_TEST_PG_CONNINFO");
+    BOOL pg = conninfo && *conninfo;
+    NSString* commitInfo = pg ? @"Commit before Rova quits, or roll back. 1 of them failed and roll back either way."
+                              : @"Commit before Rova quits, or roll back.";
+    NSString* openMessage = pg ? @"2 query tabs have open transactions" : @"A query tab has an open transaction";
+    NSArray* allButtons = @[ @"Commit and Quit", @"Roll Back and Quit", @"Cancel" ];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification*) {
+                                                      expect(gVars[@"quit armed"] != nil,
+                                                             @"Rova quits only after Commit and Quit");
+                                                      int rows = takeQuitRows(sqlitePath);
+                                                      expect(rows == 1, [NSString stringWithFormat:@"Commit and Quit "
+                                                                                                   @"committed before "
+                                                                                                   @"Rova quit (%d rows)",
+                                                                                                   rows]);
+                                                      say(@"DONE failures=%d skipped=%d", gFailures, gSkipped);
+                                                      exit(gFailures ? 1 : 0);
+                                                  }];
+    if (pg) {
+        add(@"open postgres", ^BOOL {
+            rova::Session& session = rova::app().session;
+            expect(session.open_postgres(conninfo, "SELECT 1 AS one"), @"the PostgreSQL connection opens");
+            ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+            return YES;
+        });
+        add(@"postgres loaded", ^BOOL {
+            return loaded() && menuAction(@"Query", @"New Query");
+        });
+        add(@"postgres editor", waitEditor(@"a query tab on PostgreSQL"));
+        add(@"postgres begin", ^BOOL {
+            return menuAction(@"Query", @"Begin Transaction");
+        });
+        add(@"postgres fail", ^BOOL {
+            if (!queryDone()) {
+                return NO;
+            }
+            setEditorText(@"SELECT 1/0", NSMakeRange(0, 0));
+            return menuAction(@"Query", @"Run Query");
+        });
+        add(@"postgres failed", ^BOOL {
+            if (!queryDone()) {
+                return NO;
+            }
+            NSString* status = workspaceStatus();
+            expect([status containsString:@"transaction failed"],
+                   [@"a statement error fails the transaction: " stringByAppendingString:status]);
+            quitFromMenu();
+            return YES;
+        });
+        add(@"failed only", answerQuit(@"A query tab has an open transaction", @"It failed, so it can only roll back.",
+                                       @[ @"Roll Back and Quit", @"Cancel" ], @"Cancel",
+                                       @"a failed transaction gets no Commit and Quit"));
+        add(@"failed kept", ^BOOL {
+            rova::Session& session = rova::app().session;
+            expect(mainWindow().isVisible && session.failed_transaction_count() == 1,
+                   @"Cancel keeps Rova and the failed transaction");
+            return YES;
+        });
+    }
+    add(@"open sqlite", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.open_sqlite(sqlitePath.fileSystemRepresentation, nullptr), @"the SQLite file opens");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return menuAction(@"Query", @"New Query");
+    });
+    add(@"sqlite editor", waitEditor(@"a query tab on SQLite"));
+    add(@"sqlite begin", ^BOOL {
+        return menuAction(@"Query", @"Begin Transaction");
+    });
+    add(@"sqlite insert", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        setEditorText(@"INSERT INTO people (name, city) VALUES ('Quit', 'Huế')", NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"close window", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        NSString* status = workspaceStatus();
+        expect([status containsString:@"in transaction"], [@"the insert keeps the transaction: " stringByAppendingString:status]);
+        later(^{
+            [mainWindow() performClose:nil];
+        });
+        return YES;
+    });
+    add(@"window question", answerQuit(openMessage, commitInfo, allButtons, @"Cancel",
+                                       @"closing the window asks about the open transactions"));
+    add(@"window kept", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(mainWindow().isVisible && session.open_transaction_count() == (pg ? 2u : 1u),
+               @"Cancel keeps the window and the transactions");
+        quitFromMenu();
+        return YES;
+    });
+    add(@"quit question", answerQuit(openMessage, commitInfo, allButtons, @"Commit and Quit",
+                                     @"quitting asks the same question"));
+    add(@"quitting", ^BOOL {
+        return NO;
+    });
+}
+
 // Removes what failed runs left under the scratch service; it fails instead of showing a Keychain prompt.
 static void purgeKeychain(void) {
     NSString* service = @(getenv("ROVA_KEYCHAIN_SERVICE"));
@@ -1655,6 +1835,8 @@ static BOOL buildScenario(NSString* which) {
         addSummary();
     } else if ([which isEqualToString:@"query"]) {
         addQuery();
+    } else if ([which isEqualToString:@"quit"]) {
+        addQuit();
     } else if ([which isEqualToString:@"cleanup"]) {
         addCleanup();
     } else {
