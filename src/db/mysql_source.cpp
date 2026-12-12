@@ -780,7 +780,10 @@ void run_statement(Statement& st) {
                 if (g_my.error_number(m) != CR_COMMANDS_OUT_OF_SYNC) {
                     server_error();
                 } else if (stream_error(m, wait_stop, errbuf, sizeof errbuf) == Step::Cancelled) {
-                    abandon();
+                    // The statement has already ended, so this cancel needs no KILL.
+                    final_state = LoadState::Cancelled;
+                    final_msg = "";
+                    teardown = true;
                 } else if (!(kept && killed)) {
                     final_state = LoadState::Failed;
                     final_msg = errbuf;
