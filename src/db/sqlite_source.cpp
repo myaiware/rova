@@ -201,7 +201,6 @@ bool SqliteSource::open(const char* path) {
         sqlite3_close(db);
         return false;
     }
-    sqlite3_busy_handler(db, busy_wait, &cancel_);
     if (!names_.valid() && !names_.reserve(kNamesReserveBytes)) {
         copy_cstr(error_, sizeof error_, "Cannot reserve memory");
         sqlite3_close(db);
@@ -261,6 +260,8 @@ bool SqliteSource::open(const char* path) {
     path_ = {path_copy, static_cast<uint32_t>(path_len)};
     tables_ = tables;
     table_count_ = count;
+    // Set after the table list, which runs on the caller's thread where no cancel can end a lock wait.
+    sqlite3_busy_handler(db, busy_wait, &cancel_);
     db_ = db;
     return true;
 }
