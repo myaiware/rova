@@ -2,11 +2,13 @@
 
 #include "core/arena.hpp"
 #include "core/table_store.hpp"
+#include "render/chrome_view.hpp"
 #include "render/glyph_atlas.hpp"
 #include "render/grid_view.hpp"
 #include "render/hud.hpp"
 #include "render/metal_renderer.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -249,6 +251,105 @@ static void test_grid() {
     CHECK(us < 1000.0);
 }
 
+static bool on_pixels(float pt, float scale) {
+    float px = pt * scale;
+    return std::fabs(px - std::round(px)) < 1e-3f;
+}
+
+static bool snapped(const RectPt& r, float scale) {
+    return on_pixels(r.x, scale) && on_pixels(r.y, scale) && on_pixels(r.y + r.h, scale) && r.w >= 0 && r.h >= 0;
+}
+
+static void test_chrome() {
+    CTFontRef font = menlo();
+    GlyphAtlas atlas;
+    CHECK(atlas.init(font, nullptr, 12, 2, 16));
+    CFRelease(font);
+
+    ChromeView chrome;
+    chrome.set_viewport({1280, 800, 2, 28, 78, 456});
+    WorkspaceLayout plain = chrome.layout(false, 300);
+    CHECK(plain.tab_bar.h == 28 && plain.results.y == 28 && plain.editor.h == 0 && plain.splitter.h == 0);
+    CHECK(plain.status_bar.y == 800 - kStatusBarHeightPt && plain.results.y + plain.results.h == plain.status_bar.y);
+    WorkspaceLayout split = chrome.layout(true, 300);
+    CHECK(split.editor.y == 28 && split.editor.h == 300 && split.splitter.y == 328);
+    CHECK(split.splitter.h == kSplitterHeightPt && split.results.y == 328 + kSplitterHeightPt);
+    CHECK(split.results.y + split.results.h == split.status_bar.y);
+    CHECK(chrome.layout(true, 10000).results.h == kResultsMinHeightPt);
+    CHECK(chrome.layout(true, 0).editor.h == kEditorMinHeightPt);
+    GridViewport results = chrome.results_viewport(split);
+    CHECK(results.width_pt == 1280 && results.height_pt == split.results.h && results.top_inset_pt == 0);
+
+    chrome.set_viewport({333.3f, 150.7f, 1.5f, 27.9f, 10, 10});
+    WorkspaceLayout odd = chrome.layout(true, 41.3f);
+    CHECK(snapped(odd.tab_bar, 1.5f) && snapped(odd.editor, 1.5f) && snapped(odd.splitter, 1.5f));
+    CHECK(snapped(odd.results, 1.5f) && snapped(odd.status_bar, 1.5f));
+    CHECK(odd.results.h >= 0 && odd.results.y + odd.results.h <= 150.7f + 0.5f);
+    chrome.set_viewport({200, 40, 2, 28, 0, 0});
+    WorkspaceLayout cramped = chrome.layout(true, 100);
+    CHECK(cramped.editor.h >= 0 && cramped.results.h >= 0 && cramped.splitter.h >= 0);
+
+    Arena arena;
+    CHECK(arena.reserve(kMaxQuadsPerPass * sizeof(GpuQuad)));
+    GpuQuad* quads = arena.alloc_array<GpuQuad>(kMaxQuadsPerPass);
+    CHECK(quads);
+
+    chrome.set_viewport({1280, 800, 2, 28, 78, 456});
+    WorkspaceTab tabs[3] = {{{"Benchmark", 9}, false, false, false},
+                            {{"Query 1", 7}, true, true, false},
+                            {{"Query 2", 7}, false, true, true}};
+    WorkspaceChrome wc = {tabs, 3, true, {"3 rows", 6}, {"Run a query", 11}};
+    uint32_t n = chrome.build(atlas, wc, split, quads, kMaxQuadsPerPass);
+    CHECK(n > 0 && finite_quads(quads, n) && overlaps_viewport(quads, n, 2560, 1600));
+    CHECK(chrome.hit_test(5, 5).kind == ChromeHitKind::None);
+    float x = 78 + 20;
+    ChromeHit first = chrome.hit_test(x, 14);
+    CHECK(first.kind == ChromeHitKind::Tab && first.tab == 0);
+    uint32_t seen = 0;
+    ChromeHit close = {ChromeHitKind::None, 0};
+    ChromeHit add = {ChromeHitKind::None, 0};
+    for (float probe = 78; probe < 1280 - 456; probe += 1) {
+        ChromeHit hit = chrome.hit_test(probe, 14);
+        if (hit.kind == ChromeHitKind::Tab) {
+            seen |= 1u << hit.tab;
+        } else if (hit.kind == ChromeHitKind::CloseTab && close.kind == ChromeHitKind::None) {
+            close = hit;
+        } else if (hit.kind == ChromeHitKind::AddTab) {
+            add = hit;
+        }
+    }
+    CHECK(seen == 7 && close.kind == ChromeHitKind::CloseTab && close.tab == 1 && add.kind == ChromeHitKind::AddTab);
+    CHECK(chrome.hit_test(640, split.splitter.y + 1).kind == ChromeHitKind::Splitter);
+    CHECK(chrome.hit_test(640, split.splitter.y - 2).kind == ChromeHitKind::Splitter);
+    CHECK(chrome.hit_test(640, split.results.y + 20).kind == ChromeHitKind::None);
+    n = chrome.build(atlas, wc, plain, quads, kMaxQuadsPerPass);
+    CHECK(chrome.hit_test(640, plain.results.y + 1).kind == ChromeHitKind::None);
+
+    WorkspaceTab many[kMaxWorkspaceTabs + 4];
+    for (uint32_t i = 0; i < kMaxWorkspaceTabs + 4; ++i) {
+        many[i] = {{"Query", 5}, i == 33, true, false};
+    }
+    WorkspaceChrome crowded = {many, kMaxWorkspaceTabs + 4, true, {nullptr, 0}, {nullptr, 0}};
+    n = chrome.build(atlas, crowded, plain, quads, kMaxQuadsPerPass);
+    CHECK(n > 0 && overlaps_viewport(quads, n, 2560, 1600));
+    bool active_drawn = false;
+    uint32_t lowest = UINT32_MAX;
+    for (float probe = 78; probe < 1280 - 456; probe += 1) {
+        ChromeHit hit = chrome.hit_test(probe, 14);
+        if (hit.kind == ChromeHitKind::Tab) {
+            active_drawn |= hit.tab == 33;
+            lowest = std::min(lowest, hit.tab);
+        }
+    }
+    CHECK(active_drawn && lowest > 0);
+
+    CHECK(chrome.build(atlas, wc, split, quads, 7) == 7);
+    GpuQuad moved = quads[0];
+    offset_quads(quads, 1, 3, 5);
+    CHECK(quads[0].x == moved.x + 3 && quads[0].y == moved.y + 5 && quads[0].w == moved.w);
+    printf("chrome ok\n");
+}
+
 static void test_hud() {
     char buf[96];
     uint32_t len = format_hud(buf, sizeof buf, 10000000, 34.5, 0.21);
@@ -357,6 +458,92 @@ static void test_scale_switch(id<MTLDevice> device, id<MTLLibrary> library) {
     CHECK(differing == 0);
     moved.shutdown();
     created.shutdown();
+}
+
+// Grid quads that reach past the results area must end up under the chrome, so the bars look the same with and
+// without a grid in the frame.
+static void test_chrome_covers_grid(id<MTLDevice> device, id<MTLLibrary> library) {
+    CTFontRef font = menlo();
+    MetalRenderer renderer;
+    CHECK(renderer.init(device, library, MTLPixelFormatBGRA8Unorm, font, nullptr, 12, 2));
+    CFRelease(font);
+    const float scale = 2;
+    const uint32_t w = 1280, h = 840;
+    ChromeView chrome;
+    chrome.set_viewport({w / scale, h / scale, scale, 28, 78, 120});
+    WorkspaceLayout layout = chrome.layout(true, 133.3f);
+
+    TableStore store;
+    CHECK(store.init_procedural(kBenchmarkRows));
+    GridView grid;
+    grid.attach(&store);
+    grid.set_char_width(renderer.atlas().advance_pt());
+    grid.set_viewport(chrome.results_viewport(layout));
+    CHECK(grid.sync());
+    grid.scroll_by(37.5, 11.25);
+
+    WorkspaceTab tabs[2] = {{{"Benchmark", 9}, false, false, false}, {{"Query 1", 7}, true, true, true}};
+    WorkspaceChrome wc = {tabs, 2, true, {"status", 6}, {nullptr, 0}};
+    const GridChrome none = {nullptr, 0, {nullptr, 0}};
+    id<MTLTexture> target = make_target(device, w, h);
+    Arena arena;
+    CHECK(arena.reserve(page_round_up(size_t(w) * h * 4 * 4)));
+    uint8_t* with_grid = static_cast<uint8_t*>(arena.alloc(size_t(w) * h * 4));
+    uint8_t* chrome_only = static_cast<uint8_t*>(arena.alloc(size_t(w) * h * 4));
+    CHECK(with_grid && chrome_only);
+
+    const float rx0 = std::round(layout.results.x * scale);
+    const float ry0 = std::round(layout.results.y * scale);
+    const float ry1 = std::round((layout.results.y + layout.results.h) * scale);
+    uint32_t overflow = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        PassSlot slot;
+        CHECK(renderer.begin_pass(&slot));
+        uint32_t n = 0;
+        if (pass == 0) {
+            n = grid.build(renderer.atlas(), none, slot.quads, slot.capacity);
+            offset_quads(slot.quads, n, rx0, ry0);
+            for (uint32_t i = 0; i < n; ++i) {
+                overflow += slot.quads[i].y < ry0 || slot.quads[i].y + slot.quads[i].h > ry1;
+            }
+        }
+        n += chrome.build(renderer.atlas(), wc, layout, slot.quads + n, slot.capacity - n);
+        PassTarget pt = {};
+        pt.texture = target;
+        pt.clear = true;
+        pt.clear_rgba[0] = 0x1E / 255.0f;
+        pt.clear_rgba[1] = 0x1F / 255.0f;
+        pt.clear_rgba[2] = 0x23 / 255.0f;
+        pt.clear_rgba[3] = 1;
+        pt.wait_until_completed = true;
+        CHECK(renderer.end_pass(slot, n, pt));
+        renderer.wait_idle();
+        [target getBytes:pass == 0 ? with_grid : chrome_only
+             bytesPerRow:w * 4
+              fromRegion:MTLRegionMake2D(0, 0, w, h)
+             mipmapLevel:0];
+    }
+    uint32_t outside_diff = 0;
+    uint32_t inside_diff = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        bool in_results = y >= ry0 && y < ry1;
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t i = (size_t(y) * w + x) * 4;
+            bool differs = memcmp(with_grid + i, chrome_only + i, 4) != 0;
+            if (in_results) {
+                inside_diff += differs;
+            } else {
+                outside_diff += differs;
+            }
+        }
+    }
+    char path[256];
+    snprintf(path, sizeof path, "%s/chrome_test.png", output_dir());
+    write_png(path, with_grid, w * 4, 0, 0, w, h, arena);
+    printf("chrome cover: %u grid quads past the results area, %u pixels differ outside it, %u inside\n", overflow,
+           outside_diff, inside_diff);
+    CHECK(overflow > 0 && outside_diff == 0 && inside_diff > 0);
+    renderer.shutdown();
 }
 
 static void test_metal(id<MTLDevice> device, id<MTLLibrary> library) {
@@ -473,10 +660,12 @@ int main() {
     test_atlas();
     test_hud();
     test_grid();
+    test_chrome();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CHECK(device);
     id<MTLLibrary> library = make_library(device);
     test_scale_switch(device, library);
+    test_chrome_covers_grid(device, library);
     test_metal(device, library);
     printf("render_tests passed\n");
     return 0;
