@@ -916,8 +916,10 @@ void MysqlSource::run_worker() {
 
 // Session half: the handle is kept in handle_ between runs.
 
+// close() also runs it on the caller's thread, which needs the client's thread state too.
 void MysqlSession::drop_handle() {
     if (handle_ != nullptr) {
+        g_my.thread_init();
         g_my.close(static_cast<MYSQL*>(handle_));
         handle_ = nullptr;
     }
