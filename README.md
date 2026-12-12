@@ -35,3 +35,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 open build/Rova.app
 ```
+
+## License
+
+Rova is released under the [MIT License](LICENSE)
