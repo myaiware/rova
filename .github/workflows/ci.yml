@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  check:
+    name: Check (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The same client formulas as release.yml, plus the servers the live tests talk to.
+      - name: Install the build tools, client libraries and test servers
+        run: brew install ninja libpq mysql-client@8.4 postgresql@17 mysql@8.4
+
+      - name: Start PostgreSQL and MySQL
+        run: |
+          data="$RUNNER_TEMP/db"
+          mkdir -p "$data"
+          pg="$(brew --prefix postgresql@17)/bin"
+          "$pg/initdb" -D "$data/pg" -U postgres --auth=trust > /dev/null
+          "$pg/pg_ctl" -D "$data/pg" -o "-p 54329 -k $data -c listen_addresses=127.0.0.1" -l "$data/pg.log" -w start
+          my="$(brew --prefix mysql@8.4)"
+          "$my/bin/mysqld" --no-defaults --basedir="$my" --datadir="$data/my" --initialize-insecure
+          "$my/bin/mysqld" --no-defaults --basedir="$my" --datadir="$data/my" --port=3407 --bind-address=127.0.0.1 \
+            --socket="$data/my.sock" --mysqlx=OFF --pid-file="$data/my.pid" --log-error="$data/my.err" --daemonize
+          for _ in $(seq 1 60); do
+            "$my/bin/mysqladmin" --no-defaults -uroot --socket="$data/my.sock" ping > /dev/null 2>&1 && break
+            sleep 1
+          done
+          "$my/bin/mysql" --no-defaults -uroot --socket="$data/my.sock" -e "CREATE DATABASE rova_test"
+          {
+            echo "ROVA_TEST_PG_CONNINFO=host=127.0.0.1 port=54329 user=postgres dbname=postgres"
+            echo "ROVA_TEST_MYSQL_URL=mysql://root@127.0.0.1:3407/rova_test"
+            echo "ROVA_TEST_MYSQL_SOCKET_URL=mysql://root@localhost/rova_test?socket=$data/my.sock"
+          } >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DROVA_WERROR=ON -DROVA_MYSQL_PREFIX="$(brew --prefix mysql-client@8.4)"
+
+      - name: Build
+        run: cmake --build build 2>&1 | tee build.log
+
+      - name: No warnings
+        run: |
+          if grep -E "warning:|ld:" build.log; then
+            echo "::error::The build printed warnings"
+            exit 1
+          fi
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
