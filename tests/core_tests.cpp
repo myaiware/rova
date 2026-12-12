@@ -1,0 +1,1028 @@
+#include "core/arena.hpp"
+#include "core/table_store.hpp"
+#include "core/text.h"
+#include "db/connection_url.hpp"
+#include "db/mysql_source.hpp"
+#include "db/pg_source.hpp"
+#include "db/sqlite_source.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sqlite3.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+using namespace rova;
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond)                                                      \
+    do {                                                                 \
+        g_checks++;                                                      \
+        if (!(cond)) {                                                   \
+            g_failures++;                                                \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                \
+    } while (0)
+
+static bool eq(StrView v, const char* s) {
+    const size_t n = std::strlen(s);
+    return v.len == n && (n == 0 || std::memcmp(v.ptr, s, n) == 0);
+}
+
+static bool eq_bytes(StrView v, const void* p, size_t n) {
+    return v.len == n && (n == 0 || std::memcmp(v.ptr, p, n) == 0);
+}
+
+static void test_arena() {
+    Arena a;
+    CHECK(!a.valid());
+    CHECK(!a.reserve(0));
+    CHECK(a.reserve(100000));
+    CHECK(!a.reserve(100000));
+    CHECK(a.valid());
+    CHECK(reinterpret_cast<uintptr_t>(a.base()) % kPageSize == 0);
+    CHECK(a.capacity() == page_round_up(100000));
+    CHECK(a.capacity() % kPageSize == 0);
+
+    void* p1 = a.alloc(1, 1);
+    CHECK(p1 == a.base());
+    void* p16 = a.alloc(8, 16);
+    CHECK(reinterpret_cast<uintptr_t>(p16) % 16 == 0);
+    void* p64 = a.alloc(8, 64);
+    CHECK(reinterpret_cast<uintptr_t>(p64) % 64 == 0);
+    void* p4k = a.alloc(8, 4096);
+    CHECK(reinterpret_cast<uintptr_t>(p4k) % 4096 == 0);
+    CHECK(a.alloc(8, 3) == nullptr);
+    CHECK(a.alloc(8, 0) == nullptr);
+    CHECK(a.alloc(8, kPageSize * 2) == nullptr);
+
+    const size_t used = a.used();
+    void* same = a.alloc(0, 16);
+    CHECK(same != nullptr);
+    CHECK(a.used() == used);
+
+    const size_t hw = a.high_water();
+    CHECK(a.alloc(a.capacity(), 16) == nullptr);
+    CHECK(a.used() == used);
+    CHECK(a.high_water() == hw);
+    CHECK(a.alloc_array<uint64_t>(SIZE_MAX / 4) == nullptr);
+    CHECK(a.used() == used);
+
+    a.reset();
+    CHECK(a.used() == 0);
+    CHECK(a.high_water() == hw);
+    CHECK(a.alloc(1, 1) == a.base());
+
+    uint8_t* data = static_cast<uint8_t*>(a.alloc(40000, 16));
+    CHECK(data != nullptr);
+    std::memset(data, 0xAB, 40000);
+    uint8_t* base_before = a.base();
+    CHECK(a.purge());
+    CHECK(a.base() == base_before);
+    CHECK(a.used() == 0);
+    CHECK(a.high_water() == 0);
+    bool zeroed = true;
+    for (size_t i = 0; i < 40000; i++) {
+        zeroed = zeroed && base_before[i] == 0;
+    }
+    CHECK(zeroed);
+
+    uint64_t* arr = a.alloc_array<uint64_t>(10);
+    CHECK(arr != nullptr && reinterpret_cast<uintptr_t>(arr) % alignof(uint64_t) == 0);
+
+    a.release();
+    CHECK(!a.valid());
+    CHECK(a.capacity() == 0 && a.used() == 0 && a.high_water() == 0);
+    CHECK(a.alloc(8, 8) == nullptr);
+    CHECK(a.reserve(kPageSize));
+    CHECK(a.capacity() == kPageSize);
+}
+
+static uint32_t dec(const char* s, uint32_t len, uint32_t* cp) { return rova_utf8_decode(s, len, cp); }
+
+static void test_text() {
+    uint32_t cp = 0;
+    CHECK(dec("", 0, &cp) == 0);
+    CHECK(dec("A", 1, &cp) == 1 && cp == 'A');
+    CHECK(dec("\xC3\xA9", 2, &cp) == 2 && cp == 0xE9);
+    CHECK(dec("\xE6\x9D\xB1", 3, &cp) == 3 && cp == 0x6771);
+    CHECK(dec("\xF0\x9F\x98\x80", 4, &cp) == 4 && cp == 0x1F600);
+    CHECK(dec("\xC0\x80", 2, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\xED\xA0\x80", 3, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\xE2\x82", 2, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\x80", 1, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\xF4\x90\x80\x80", 4, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\xE0\x80\x80", 3, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\xC3\x28", 2, &cp) == 1 && cp == 0xFFFD);
+    CHECK(dec("\xFF", 1, &cp) == 1 && cp == 0xFFFD);
+
+    CHECK(rova_cp_width('a') == 1);
+    CHECK(rova_cp_width(0x0301) == 0);
+    CHECK(rova_cp_width(0x200B) == 0);
+    CHECK(rova_cp_width(0xFEFF) == 0);
+    CHECK(rova_cp_width(0xE0100) == 0);
+    CHECK(rova_cp_width(0x6771) == 2);
+    CHECK(rova_cp_width(0xAC00) == 2);
+    CHECK(rova_cp_width(0x1F600) == 2);
+    CHECK(rova_cp_width(0x30000) == 2);
+    CHECK(rova_cp_width(0x1F300) == 2);
+    CHECK(rova_cp_width(0x0A) == 1);
+    CHECK(rova_cp_width(0x10FFFF) == 1);
+
+    CHECK(rova_utf8_display_width("abc", 3, 10) == 3);
+    CHECK(rova_utf8_display_width("abcdef", 6, 3) == 4);
+    CHECK(rova_utf8_display_width("\xE6\x9D\xB1\xE4\xBA\xAC", 6, 60) == 4);
+    CHECK(rova_utf8_display_width("e\xCC\x81", 3, 60) == 1);
+    CHECK(rova_utf8_display_width("", 0, 5) == 0);
+    CHECK(rova_utf8_display_width("abc", 3, 0) == 1);
+
+    char buf[40];
+    CHECK(rova_format_u64_grouped(0, buf, sizeof buf) == 1 && std::strcmp(buf, "0") == 0);
+    CHECK(rova_format_u64_grouped(999, buf, sizeof buf) == 3 && std::strcmp(buf, "999") == 0);
+    CHECK(rova_format_u64_grouped(1000, buf, sizeof buf) == 5 && std::strcmp(buf, "1,000") == 0);
+    CHECK(rova_format_u64_grouped(10000000, buf, sizeof buf) == 10 && std::strcmp(buf, "10,000,000") == 0);
+    CHECK(rova_format_u64_grouped(UINT64_MAX, buf, sizeof buf) == 26 &&
+          std::strcmp(buf, "18,446,744,073,709,551,615") == 0);
+    CHECK(rova_format_u64_grouped(1000, buf, 5) == 0);
+    CHECK(rova_format_u64_grouped(1000, buf, 6) == 5);
+    CHECK(rova_format_u64_grouped(0, buf, 1) == 0);
+
+    CHECK(rova_format_i64(0, buf, sizeof buf) == 1 && std::strcmp(buf, "0") == 0);
+    CHECK(rova_format_i64(-42, buf, sizeof buf) == 3 && std::strcmp(buf, "-42") == 0);
+    CHECK(rova_format_i64(INT64_MIN, buf, sizeof buf) == 20 && std::strcmp(buf, "-9223372036854775808") == 0);
+    CHECK(rova_format_i64(INT64_MAX, buf, sizeof buf) == 19 && std::strcmp(buf, "9223372036854775807") == 0);
+    CHECK(rova_format_i64(-42, buf, 3) == 0);
+}
+
+static void test_procedural() {
+    TableStore t;
+    CHECK(t.init_procedural(kBenchmarkRows));
+    CHECK(t.mode() == StoreMode::Procedural);
+    CHECK(t.schema_ready());
+    CHECK(t.row_count() == 10000000);
+    CHECK(t.load_state() == LoadState::Done);
+    CHECK(t.column_count() == 8);
+    static const char* const names[8] = {"id", "uuid", "full_name", "email", "amount", "created_at", "status", "city"};
+    for (uint32_t c = 0; c < 8; c++) {
+        CHECK(eq(t.column(c).name, names[c]));
+    }
+    CHECK(t.column(0).kind == CellKind::Integer && t.column(0).align == ColumnAlign::Right);
+    CHECK(t.column(4).kind == CellKind::Real && t.column(4).align == ColumnAlign::Right);
+    CHECK(t.column(1).kind == CellKind::Text && t.column(1).align == ColumnAlign::Left);
+    CHECK(t.column(0).width_chars == 9 && t.column(1).width_chars == 36 && t.column(7).width_chars == 14);
+
+    CHECK(eq(t.cell(0, 0).text, "1"));
+    CHECK(eq(t.cell(9999999, 0).text, "10000000"));
+    CHECK(t.cell(0, 0).kind == CellKind::Integer);
+    CHECK(t.cell(0, 4).kind == CellKind::Real);
+    CHECK(t.cell(0, 3).kind == CellKind::Text);
+    CHECK(t.cell(10000000, 0).text.len == 0);
+
+    for (uint32_t r : {0u, 1u, 77u, 123456u, 9999999u}) {
+        const StrView uuid = t.cell(r, 1).text;
+        CHECK(uuid.len == 36 && uuid.ptr[8] == '-' && uuid.ptr[13] == '-' && uuid.ptr[18] == '-' &&
+              uuid.ptr[23] == '-' && uuid.ptr[14] == '4');
+        const StrView amount = t.cell(r, 4).text;
+        CHECK(amount.len >= 4 && amount.ptr[amount.len - 3] == '.');
+        const StrView when = t.cell(r, 5).text;
+        CHECK(when.len == 19 && when.ptr[4] == '-' && when.ptr[7] == '-' && when.ptr[10] == ' ' &&
+              when.ptr[13] == ':' && when.ptr[16] == ':');
+        CHECK(std::memcmp(when.ptr, "20", 2) == 0);
+        const StrView email = t.cell(r, 3).text;
+        CHECK(std::memchr(email.ptr, '@', email.len) != nullptr);
+    }
+    const StrView first_date = t.cell(0, 5).text;
+    CHECK(std::memcmp(first_date.ptr, "2015-01-01 00:00:", 17) == 0);
+
+    char saved[8][128];
+    uint32_t saved_len[8];
+    for (uint32_t c = 0; c < 8; c++) {
+        const StrView v = t.cell(123456, c).text;
+        CHECK(v.len < sizeof saved[c]);
+        std::memcpy(saved[c], v.ptr, v.len);
+        saved_len[c] = v.len;
+    }
+    for (uint64_t p = 0; p < 1000; p++) {
+        for (uint32_t c = 0; c < 8; c++) {
+            (void)t.cell(p * 64 * 7 + 5, c);
+        }
+    }
+    for (uint32_t c = 0; c < 8; c++) {
+        CHECK(eq_bytes(t.cell(123456, c).text, saved[c], saved_len[c]));
+    }
+
+    bool non_ascii = false;
+    for (uint64_t r = 0; r < 100; r++) {
+        const StrView v = t.cell(r, 7).text;
+        for (uint32_t i = 0; i < v.len; i++) {
+            non_ascii = non_ascii || static_cast<uint8_t>(v.ptr[i]) >= 0x80;
+        }
+    }
+    CHECK(non_ascii);
+
+    for (uint64_t p = 0; p < 100000; p++) {
+        (void)t.cell(p * 64, 0);
+        (void)t.cell(p * 64 + 63, 7);
+    }
+    CHECK(t.resident_bytes() < size_t(4) << 20);
+    std::printf("procedural resident after 100k pages: %zu bytes\n", t.resident_bytes());
+
+    constexpr uint64_t kCalls = 1000000;
+    uint64_t rng = 0x1234567;
+    uint64_t sink = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint64_t i = 0; i < kCalls; i++) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        const uint64_t row = (rng >> 33) % kBenchmarkRows;
+        sink += t.cell(row, static_cast<uint32_t>(rng & 7)).text.len;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(kCalls);
+    std::printf("procedural cell(): %.1f ns/cell (random, sink %llu)\n", ns, static_cast<unsigned long long>(sink));
+
+    const uint32_t gen = t.generation();
+    CHECK(t.init_procedural(1000));
+    CHECK(t.generation() > gen);
+    CHECK(t.row_count() == 1000);
+    CHECK(eq(t.cell(999, 0).text, "1000"));
+    CHECK(t.cell(1000, 0).text.len == 0);
+    t.release();
+    CHECK(t.mode() == StoreMode::Empty);
+}
+
+static bool put_text(TableStore& t, CellSlice* slot, const char* s, CellKind kind) {
+    uint32_t off = 0;
+    const size_t n = std::strlen(s);
+    char* dst = t.alloc_bytes(static_cast<uint32_t>(n), &off);
+    if (dst == nullptr) {
+        return false;
+    }
+    std::memcpy(dst, s, n);
+    *slot = make_cell(off, static_cast<uint32_t>(n), kind);
+    return true;
+}
+
+static void test_materialized() {
+    TableStore t;
+    CHECK(!t.begin_materialized(kMaxColumns + 1));
+    CHECK(t.begin_materialized(0));
+    CHECK(t.append_row() == nullptr);
+    t.publish_schema();
+    t.finish(LoadState::Done, StrView{"", 0});
+    CHECK(t.schema_ready() && t.column_count() == 0 && t.row_count() == 0);
+    t.reset();
+
+    const uint32_t gen = t.generation();
+    CHECK(t.begin_materialized(3));
+    CHECK(t.mode() == StoreMode::Materialized);
+    CHECK(t.load_state() == LoadState::Loading);
+    CHECK(!t.schema_ready());
+    CHECK(t.set_column(0, StrView{"n", 1}, CellKind::Integer, 1));
+    CHECK(t.set_column(1, StrView{"label", 5}, CellKind::Text, 500));
+    CHECK(t.set_column(2, StrView{"ratio", 5}, CellKind::Real, 12));
+    CHECK(!t.set_column(3, StrView{"x", 1}, CellKind::Text, 10));
+    t.publish_schema();
+    CHECK(t.schema_ready());
+    CHECK(t.column_count() == 3);
+    CHECK(eq(t.column(0).name, "n") && t.column(0).width_chars == kMinColumnChars);
+    CHECK(t.column(0).align == ColumnAlign::Right);
+    CHECK(t.column(1).width_chars == kMaxColumnChars && t.column(1).align == ColumnAlign::Left);
+    CHECK(t.column(2).align == ColumnAlign::Right && t.column(2).width_chars == 12);
+
+    for (int i = 0; i < 1000; i++) {
+        CellSlice* row = t.append_row();
+        CHECK(row != nullptr);
+        if (row == nullptr) {
+            break;
+        }
+        char num[16];
+        rova_format_i64(i, num, sizeof num);
+        CHECK(put_text(t, &row[0], num, CellKind::Integer));
+        if (i % 3 == 0) {
+            row[1] = make_cell(0, 0, CellKind::Null);
+        } else {
+            CHECK(put_text(t, &row[1], "Z\xC3\xBCrich", CellKind::Text));
+        }
+        CHECK(put_text(t, &row[2], "2.5", CellKind::Real));
+        if (i == 999) {
+            t.publish_rows();
+        }
+    }
+    CHECK(t.rows_appended() == 1000);
+    t.finish(LoadState::Truncated, StrView{"cut", 3});
+    CHECK(t.row_count() == 1000);
+    CHECK(t.load_state() == LoadState::Truncated);
+    CHECK(eq(t.status_message(), "cut"));
+    CHECK(eq(t.cell(7, 0).text, "7") && t.cell(7, 0).kind == CellKind::Integer);
+    CHECK(eq(t.cell(999, 0).text, "999"));
+    CHECK(t.cell(0, 1).kind == CellKind::Null && t.cell(0, 1).text.len == 0 && t.cell(0, 1).text.ptr == nullptr);
+    CHECK(eq(t.cell(1, 1).text, "Z\xC3\xBCrich") && t.cell(1, 1).kind == CellKind::Text);
+    CHECK(eq(t.cell(2, 2).text, "2.5") && t.cell(2, 2).kind == CellKind::Real);
+    CHECK(t.cell(1000, 0).text.len == 0);
+    CHECK(t.cell(0, 3).text.len == 0);
+    CHECK(t.resident_bytes() > 0);
+
+    const size_t before = t.resident_bytes();
+    t.reset();
+    CHECK(t.row_count() == 0);
+    CHECK(!t.schema_ready());
+    CHECK(t.generation() > gen);
+    CHECK(t.mode() == StoreMode::Empty);
+    CHECK(t.load_state() == LoadState::Idle);
+    CHECK(t.column_count() == 0);
+    CHECK(t.resident_bytes() < before);
+    CHECK(t.resident_bytes() == 0);
+
+    CHECK(t.begin_materialized(1));
+    CellSlice* row = t.append_row();
+    CHECK(row != nullptr && put_text(t, &row[0], "again", CellKind::Text));
+    t.publish_rows();
+    CHECK(eq(t.cell(0, 0).text, "again"));
+    t.release();
+}
+
+static bool wait_done(SqliteSource& src) {
+    for (int i = 0; i < 1000; i++) {
+        if (!src.loading()) {
+            return true;
+        }
+        usleep(10000);
+    }
+    return false;
+}
+
+static void exec_ok(sqlite3* db, const char* sql) {
+    char* err = nullptr;
+    const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err);
+    CHECK(rc == SQLITE_OK);
+    if (err != nullptr) {
+        std::fprintf(stderr, "sqlite: %s\n", err);
+        sqlite3_free(err);
+    }
+}
+
+static void test_sqlite() {
+    const char* tmp = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = "/tmp";
+    }
+    char db_path[1024];
+    char txt_path[1024];
+    std::snprintf(db_path, sizeof db_path, "%s/rova_core_test_%d.db", tmp, static_cast<int>(getpid()));
+    std::snprintf(txt_path, sizeof txt_path, "%s/rova_core_test_%d.txt", tmp, static_cast<int>(getpid()));
+    unlink(db_path);
+
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(db_path, &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, score REAL, avatar BLOB, note TEXT)");
+    {
+        char long_text[256];
+        std::memset(long_text, 'x', 250);
+        long_text[250] = '\0';
+        sqlite3_stmt* st = nullptr;
+        CHECK(sqlite3_prepare_v2(db, "INSERT INTO people VALUES(?1,?2,?3,?4,?5)", -1, &st, nullptr) == SQLITE_OK);
+        const unsigned char blob[3] = {0x00, 0xFF, 0x10};
+        sqlite3_bind_int(st, 1, 1);
+        sqlite3_bind_text(st, 2, "Z\xC3\xBCrich", -1, SQLITE_STATIC);
+        sqlite3_bind_double(st, 3, 2.5);
+        sqlite3_bind_blob(st, 4, blob, 3, SQLITE_STATIC);
+        sqlite3_bind_text(st, 5, long_text, -1, SQLITE_STATIC);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_int(st, 1, 2);
+        sqlite3_bind_text(st, 2, "\xE6\x9D\xB1\xE4\xBA\xAC\xE3\x82\xBF\xE3\x83\xAF\xE3\x83\xBC", -1, SQLITE_STATIC);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_int(st, 1, 3);
+        CHECK(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    }
+    exec_ok(db, "CREATE TABLE big(n INTEGER, s TEXT)");
+    exec_ok(db, "BEGIN");
+    exec_ok(db,
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 200000) "
+            "INSERT INTO big SELECT x, 'row-' || x FROM c");
+    exec_ok(db, "COMMIT");
+    exec_ok(db, "CREATE VIEW v_people AS SELECT id, name FROM people");
+    sqlite3_close(db);
+
+    SqliteSource src;
+    TableStore store;
+    CHECK(src.open(db_path));
+    CHECK(src.is_open());
+    CHECK(src.table_count() == 3);
+    CHECK(eq(src.table_name(0), "big") && eq(src.table_name(1), "people") && eq(src.table_name(2), "v_people"));
+    CHECK(src.find_table(StrView{"people", 6}) == 1);
+    CHECK(src.find_table(StrView{"nope", 4}) == -1);
+    CHECK(src.file_name().len > 0 && std::strncmp(src.file_name().ptr, "rova_core_test_", 15) == 0);
+    CHECK(src.path().len == std::strlen(db_path));
+
+    CHECK(src.load_table_async(1, &store));
+    CHECK(wait_done(src));
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(store.schema_ready() && store.row_count() == 3 && store.column_count() == 5);
+    CHECK(eq(store.column(0).name, "id") && eq(store.column(3).name, "avatar"));
+    for (uint32_t c = 0; c < 5; c++) {
+        CHECK(store.column(c).width_chars >= 4 && store.column(c).width_chars <= 60);
+    }
+    CHECK(store.column(0).kind == CellKind::Integer && store.column(2).kind == CellKind::Real);
+    CHECK(store.column(3).kind == CellKind::Blob && store.column(1).kind == CellKind::Text);
+    CHECK(store.column(4).width_chars == 60);
+    CHECK(eq(store.cell(0, 0).text, "1") && store.cell(0, 0).kind == CellKind::Integer);
+    CHECK(eq(store.cell(0, 1).text, "Z\xC3\xBCrich"));
+    CHECK(eq(store.cell(0, 2).text, "2.5") && store.cell(0, 2).kind == CellKind::Real);
+    const unsigned char blob[3] = {0x00, 0xFF, 0x10};
+    CHECK(eq_bytes(store.cell(0, 3).text, blob, 3) && store.cell(0, 3).kind == CellKind::Blob);
+    CHECK(store.cell(0, 4).text.len == 250);
+    CHECK(eq(store.cell(1, 1).text, "\xE6\x9D\xB1\xE4\xBA\xAC\xE3\x82\xBF\xE3\x83\xAF\xE3\x83\xBC"));
+    CHECK(store.cell(1, 2).kind == CellKind::Null && store.cell(1, 3).kind == CellKind::Null);
+    CHECK(store.cell(2, 1).kind == CellKind::Null && store.cell(2, 4).kind == CellKind::Null);
+    CHECK(eq(store.cell(2, 0).text, "3"));
+
+    CHECK(src.load_table_async(2, &store));
+    CHECK(wait_done(src));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 3 && store.column_count() == 2);
+
+    CHECK(src.load_table_async(0, &store));
+    src.cancel_and_wait();
+    CHECK(!src.loading());
+    CHECK(store.load_state() == LoadState::Cancelled || store.load_state() == LoadState::Done);
+
+    CHECK(src.load_table_async(0, &store));
+    CHECK(wait_done(src));
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(store.row_count() == 200000 && store.column_count() == 2);
+    CHECK(eq(store.cell(0, 0).text, "1") && eq(store.cell(0, 1).text, "row-1"));
+    CHECK(eq(store.cell(199999, 0).text, "200000") && eq(store.cell(199999, 1).text, "row-200000"));
+    CHECK(store.column(1).width_chars >= 4 && store.column(1).width_chars <= 60);
+
+    const char* empty_sql = "SELECT 1 AS one WHERE 0";
+    CHECK(src.load_sql_async(StrView{empty_sql, static_cast<uint32_t>(std::strlen(empty_sql))}, &store));
+    CHECK(wait_done(src));
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(store.schema_ready() && store.row_count() == 0 && store.column_count() == 1);
+    CHECK(eq(store.column(0).name, "one"));
+
+    const char* bad_sql = "SELEC nonsense";
+    CHECK(src.load_sql_async(StrView{bad_sql, static_cast<uint32_t>(std::strlen(bad_sql))}, &store));
+    CHECK(wait_done(src));
+    CHECK(store.load_state() == LoadState::Failed);
+    CHECK(store.status_message().len > 0);
+
+    CHECK(!src.load_table_async(99, &store));
+
+    src.close();
+    CHECK(!src.is_open() && src.table_count() == 0);
+
+    FILE* f = std::fopen(txt_path, "w");
+    CHECK(f != nullptr);
+    if (f != nullptr) {
+        for (int i = 0; i < 200; i++) {
+            std::fputs("this is plain text, not a sqlite database\n", f);
+        }
+        std::fclose(f);
+    }
+    SqliteSource bad;
+    CHECK(!bad.open(txt_path));
+    CHECK(!bad.is_open());
+    CHECK(bad.error().len > 0);
+    CHECK(!bad.open("/nonexistent/dir/none.db"));
+    CHECK(bad.error().len > 0);
+
+    store.release();
+    unlink(db_path);
+    unlink(txt_path);
+}
+
+// Only the reserved sqlite_ prefix is internal; an underscore in LIKE would also match names such as sqlite3_logs.
+static void test_sqlite_internal_tables() {
+    const char* tmp = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = "/tmp";
+    }
+    char db_path[1024];
+    std::snprintf(db_path, sizeof db_path, "%s/rova_core_names_%d.db", tmp, static_cast<int>(getpid()));
+    unlink(db_path);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(db_path, &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE sqlite3_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, line TEXT)");
+    exec_ok(db, "INSERT INTO sqlite3_logs(line) VALUES ('started')");
+    exec_ok(db, "CREATE TABLE sqliteXnotes(id INTEGER)");
+    exec_ok(db, "ANALYZE");
+    sqlite3_close(db);
+
+    SqliteSource src;
+    CHECK(src.open(db_path));
+    CHECK(src.table_count() == 2);
+    CHECK(src.find_table(StrView{"sqlite3_logs", 12}) >= 0);
+    CHECK(src.find_table(StrView{"sqliteXnotes", 12}) >= 0);
+    CHECK(src.find_table(StrView{"sqlite_sequence", 15}) == -1);
+    CHECK(src.find_table(StrView{"sqlite_stat1", 12}) == -1);
+    src.close();
+    unlink(db_path);
+}
+
+template <class Source>
+static double cancel_ms_of(Source& source) {
+    const auto t0 = std::chrono::steady_clock::now();
+    source.cancel_and_wait();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+template <class Source>
+static bool wait_done(Source& source, int max_ms) {
+    for (int i = 0; i < max_ms && source.loading(); i++) {
+        usleep(1000);
+    }
+    return !source.loading();
+}
+
+static double cancel_ms(PgSource& pg) {
+    const auto t0 = std::chrono::steady_clock::now();
+    pg.cancel_and_wait();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// A listening socket that never answers keeps the client inside the connection handshake.
+static void test_pg_cancel_during_connect() {
+    if (!PgSource::available()) {
+        std::printf("pg connect cancel: skipped\n");
+        return;
+    }
+    const char* tmp = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0' || std::strlen(tmp) > 60) {
+        tmp = "/tmp";
+    }
+    char dir[256];
+    std::snprintf(dir, sizeof dir, "%s/rova_pg_%d", tmp, static_cast<int>(getpid()));
+    mkdir(dir, 0700);
+    const int port = 50000 + static_cast<int>(getpid() % 10000);
+    sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    const int path_len = std::snprintf(addr.sun_path, sizeof addr.sun_path, "%s/.s.PGSQL.%d", dir, port);
+    CHECK(path_len > 0 && static_cast<size_t>(path_len) < sizeof addr.sun_path);
+    unlink(addr.sun_path);
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    CHECK(bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0);
+    CHECK(listen(fd, 8) == 0);
+
+    char conninfo[512];
+    std::snprintf(conninfo, sizeof conninfo, "host=%s port=%d user=rova dbname=rova", dir, port);
+    const char* sql = "SELECT 1";
+    PgSource pg;
+    TableStore store;
+    CHECK(pg.query_async(conninfo, StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+    usleep(200000);
+    CHECK(pg.loading());
+    const double ms = cancel_ms(pg);
+    CHECK(ms < 500);
+    CHECK(!pg.loading());
+    CHECK(store.load_state() == LoadState::Cancelled);
+    std::printf("pg: cancel during connect took %.1f ms\n", ms);
+
+    close(fd);
+    unlink(addr.sun_path);
+    rmdir(dir);
+    store.release();
+}
+
+static void test_pg() {
+    const bool available = PgSource::available();
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (!available || conninfo == nullptr || *conninfo == '\0') {
+        std::printf("pg: skipped (available=%d)\n", available ? 1 : 0);
+        return;
+    }
+    PgSource pg;
+    TableStore store;
+    const char* sql = "SELECT g, md5(g::text) FROM generate_series(1,100000) g";
+    CHECK(pg.query_async(conninfo, StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+    for (int i = 0; i < 3000 && pg.loading(); i++) {
+        usleep(10000);
+    }
+    CHECK(!pg.loading());
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(store.row_count() == 100000 && store.column_count() == 2);
+    CHECK(store.column(0).kind == CellKind::Integer);
+    CHECK(eq(store.cell(0, 0).text, "1") && eq(store.cell(99999, 0).text, "100000"));
+    CHECK(store.cell(5, 1).text.len == 32);
+    pg.cancel_and_wait();
+    std::printf("pg: streamed 100000 rows\n");
+
+    const char* lead_sql = "SET search_path TO public; SELECT 1 AS one";
+    CHECK(pg.query_async(conninfo, StrView{lead_sql, static_cast<uint32_t>(std::strlen(lead_sql))}, &store));
+    CHECK(wait_done(pg, 30000));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 1 && eq(store.cell(0, 0).text, "1"));
+    const char* command_sql = "SET search_path TO public";
+    CHECK(pg.query_async(conninfo, StrView{command_sql, static_cast<uint32_t>(std::strlen(command_sql))}, &store));
+    CHECK(wait_done(pg, 30000));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 0 && store.column_count() == 0);
+
+    const char* sleep_sql = "SELECT pg_sleep(30)";
+    const useconds_t delays[] = {0, 1000, 5000, 20000, 300000};
+    for (useconds_t delay : delays) {
+        CHECK(pg.query_async(conninfo, StrView{sleep_sql, static_cast<uint32_t>(std::strlen(sleep_sql))}, &store));
+        usleep(delay);
+        const double ms = cancel_ms(pg);
+        CHECK(ms < 1500);
+        CHECK(!pg.loading());
+        CHECK(store.load_state() == LoadState::Cancelled);
+        std::printf("pg: cancel after %u us took %.1f ms\n", static_cast<unsigned>(delay), ms);
+    }
+    store.release();
+}
+
+static bool cstr_eq(const char* a, const char* b) {
+    return (a == nullptr || b == nullptr) ? a == b : std::strcmp(a, b) == 0;
+}
+
+static void test_mysql_url() {
+    char buf[512];
+    MysqlUrl u;
+    const char* why = nullptr;
+    auto parse = [&](const char* url) {
+        return parse_mysql_url(StrView{url, static_cast<uint32_t>(std::strlen(url))}, buf, sizeof buf, &u, &why);
+    };
+
+    CHECK(parse("mysql://rova:p%40ss%3Aw%2Frd%25x@db.example:3407/shop"));
+    CHECK(cstr_eq(u.user, "rova") && cstr_eq(u.password, "p@ss:w/rd%x") && cstr_eq(u.host, "db.example"));
+    CHECK(u.port == 3407 && cstr_eq(u.database, "shop") && u.socket == nullptr && u.ssl_mode == MysqlSslMode::Default);
+
+    CHECK(parse("mysql://rova:p@ss:w@127.0.0.1/x"));
+    CHECK(cstr_eq(u.user, "rova") && cstr_eq(u.password, "p@ss:w") && cstr_eq(u.host, "127.0.0.1") && u.port == 0);
+
+    CHECK(parse("MySQL://u@[::1]:3306/d?ssl-mode=VERIFY-IDENTITY#frag"));
+    CHECK(cstr_eq(u.host, "::1") && u.port == 3306 && cstr_eq(u.database, "d"));
+    CHECK(u.ssl_mode == MysqlSslMode::VerifyIdentity && u.password == nullptr);
+
+    CHECK(parse("mariadb://root@localhost/db?serverVersion=8.0&socket=%2Ftmp%2Fmy.sock&sslmode=disabled"));
+    CHECK(cstr_eq(u.host, "localhost") && cstr_eq(u.socket, "/tmp/my.sock") && u.ssl_mode == MysqlSslMode::Disabled);
+
+    CHECK(parse("mysql://root@%2Ftmp%2Fmy.sock/db"));
+    CHECK(cstr_eq(u.host, "localhost") && cstr_eq(u.socket, "/tmp/my.sock") && cstr_eq(u.database, "db"));
+
+    CHECK(parse("  mysql://localhost\n"));
+    CHECK(u.user == nullptr && u.password == nullptr && u.database == nullptr && cstr_eq(u.host, "localhost"));
+    CHECK(parse("mysql://"));
+    CHECK(cstr_eq(u.host, "localhost") && u.port == 0);
+    CHECK(parse("mysql://:secret@h"));
+    CHECK(u.user == nullptr && cstr_eq(u.password, "secret"));
+
+    const char* bad[] = {
+        "postgres://u:secret@h/db", "mysql://u:secret@h:99999/db", "mysql://u:secret@h:/db", "mysql://u:secret@h:12a",
+        "mysql://u:%zzsecret@h",   "mysql://u:secret%00@h",       "mysql://u:secret@[::1",  "mysql://h/?ssl-mode=bogus",
+        "mysql://u:secret@h:0",
+    };
+    for (const char* url : bad) {
+        why = nullptr;
+        CHECK(!parse(url));
+        CHECK(why != nullptr && std::strstr(why, "secret") == nullptr);
+    }
+    char tiny[8];
+    const char* long_url = "mysql://someone:password@host/database";
+    CHECK(!parse_mysql_url(StrView{long_url, static_cast<uint32_t>(std::strlen(long_url))}, tiny, sizeof tiny, &u, &why));
+    CHECK(why != nullptr && std::strcmp(why, "too long") == 0);
+}
+
+static StrView sv(const char* s) { return StrView{s, static_cast<uint32_t>(std::strlen(s))}; }
+
+static void test_connection_url() {
+    char out[1024];
+    const char* nasty = "p@:/?#%& 'x\\ \xC3\xA9";
+
+    ServerLogin pg = {sv("db.example"), sv("rova"), sv("it's\\x"), sv("shop"), sv(""), sv("verify-full"), 5433};
+    CHECK(format_pg_conninfo(pg, out, sizeof out));
+    CHECK(std::strcmp(out, "host='db.example' port='5433' user='rova' password='it\\'s\\\\x' dbname='shop' "
+                           "sslmode='verify-full' fallback_application_name='Rova'") == 0);
+    ServerLogin pg_empty = {};
+    CHECK(format_pg_conninfo(pg_empty, out, sizeof out));
+    CHECK(std::strcmp(out, "fallback_application_name='Rova'") == 0);
+    ServerLogin pg_socket = {sv("/tmp/pg dir"), sv(""), sv(""), sv(""), sv("/ignored"), sv(""), 0};
+    CHECK(format_pg_conninfo(pg_socket, out, sizeof out));
+    CHECK(std::strcmp(out, "host='/tmp/pg dir' fallback_application_name='Rova'") == 0);
+
+    char buf[1024];
+    MysqlUrl u;
+    const char* why = nullptr;
+    auto round_trip = [&](const ServerLogin& login) {
+        return format_mysql_url(login, out, sizeof out) && parse_mysql_url(sv(out), buf, sizeof buf, &u, &why);
+    };
+    ServerLogin my = {sv("db.example"), sv(nasty), sv(nasty), sv("my/db?#"), sv("/tmp/my sock?.sock"), sv("verify_ca"), 3307};
+    CHECK(round_trip(my));
+    CHECK(std::strstr(out, "@db.example:3307/") != nullptr);
+    CHECK(cstr_eq(u.user, nasty) && cstr_eq(u.password, nasty) && cstr_eq(u.host, "db.example") && u.port == 3307);
+    CHECK(cstr_eq(u.database, "my/db?#") && cstr_eq(u.socket, "/tmp/my sock?.sock") && u.ssl_mode == MysqlSslMode::VerifyCa);
+
+    ServerLogin v6 = {sv("fe80::1%en0"), sv(""), sv(""), sv(""), sv(""), sv(""), 3306};
+    CHECK(round_trip(v6));
+    CHECK(std::strcmp(out, "mysql://[fe80::1%25en0]:3306") == 0);
+    CHECK(cstr_eq(u.host, "fe80::1%en0") && u.port == 3306 && u.user == nullptr);
+
+    ServerLogin password_only = {sv(""), sv(""), sv("secret"), sv(""), sv(""), sv(""), 0};
+    CHECK(round_trip(password_only));
+    CHECK(u.user == nullptr && cstr_eq(u.password, "secret") && cstr_eq(u.host, "localhost") && u.port == 0);
+
+    ServerLogin socket_host = {sv("/tmp/my.sock"), sv("root"), sv(""), sv(""), sv(""), sv(""), 0};
+    CHECK(round_trip(socket_host));
+    CHECK(cstr_eq(u.socket, "/tmp/my.sock") && cstr_eq(u.host, "localhost") && cstr_eq(u.user, "root"));
+
+    ServerLogin my_empty = {};
+    CHECK(round_trip(my_empty));
+    CHECK(std::strcmp(out, "mysql://") == 0 && cstr_eq(u.host, "localhost"));
+
+    const char nul_password[] = {'a', '\0', 'b'};
+    ServerLogin with_nul = {sv("h"), sv("u"), StrView{nul_password, 3}, sv(""), sv(""), sv(""), 0};
+    out[0] = 'x';
+    CHECK(!format_mysql_url(with_nul, out, sizeof out) && out[0] == '\0');
+    CHECK(!format_pg_conninfo(with_nul, out, sizeof out) && out[0] == '\0');
+    ServerLogin bad_port = {sv("h"), sv(""), sv(""), sv(""), sv(""), sv(""), 65536};
+    CHECK(!format_mysql_url(bad_port, out, sizeof out) && !format_pg_conninfo(bad_port, out, sizeof out));
+    char tiny[24];
+    CHECK(!format_mysql_url(my, tiny, sizeof tiny) && tiny[0] == '\0');
+    CHECK(!format_pg_conninfo(pg, tiny, sizeof tiny) && tiny[0] == '\0');
+    CHECK(!format_pg_conninfo(pg, tiny, 0));
+}
+
+static bool run_mysql(MysqlSource& my, const char* url, const char* sql, TableStore* store) {
+    return my.query_async(url, StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, store) && wait_done(my, 30000);
+}
+
+// A TCP listener on 127.0.0.1 only that never greets keeps the client inside the handshake.
+static int silent_ipv4_listener(int* port) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0);
+    CHECK(listen(fd, 8) == 0);
+    socklen_t addr_len = sizeof addr;
+    CHECK(getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+    *port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static void test_mysql_cancel_during_connect() {
+    if (!MysqlSource::available()) {
+        std::printf("mysql connect cancel: skipped\n");
+        return;
+    }
+    const char* sql = "SELECT 1";
+    MysqlSource my;
+    TableStore store;
+    const char* hosts[] = {"127.0.0.1", "localhost"};
+    for (const char* host : hosts) {
+        int port = 0;
+        const int fd = silent_ipv4_listener(&port);
+        char url[128];
+        std::snprintf(url, sizeof url, "mysql://root@%s:%d/rova", host, port);
+        CHECK(my.query_async(url, StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+        // localhost with a port must still be TCP, and reach the IPv4 listener when ::1 refuses.
+        pollfd pending = {fd, POLLIN, 0};
+        CHECK(poll(&pending, 1, 2000) == 1);
+        usleep(100000);
+        CHECK(my.loading());
+        const double ms = cancel_ms_of(my);
+        CHECK(ms < 500);
+        CHECK(!my.loading());
+        CHECK(store.load_state() == LoadState::Cancelled);
+        std::printf("mysql: cancel during connect to %s took %.1f ms\n", host, ms);
+        close(fd);
+    }
+
+    CHECK(!my.query_async("http://example/db", StrView{sql, 8}, &store));
+    CHECK(std::strstr(my.error().ptr, "Invalid MySQL URL") != nullptr);
+    store.release();
+}
+
+static const char* kDigits = "(SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 "
+                             "UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL "
+                             "SELECT 9)";
+
+// Statements carry the test's pid, so a second test run on the same server is not counted or killed.
+static char g_sleep_sql[64];
+static char g_lost_marker[64];
+
+static uint64_t count_sleepers(const char* url) {
+    MysqlSource my;
+    TableStore store;
+    char sql[256];
+    std::snprintf(sql, sizeof sql, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO = '%s'",
+                  g_sleep_sql);
+    if (!run_mysql(my, url, sql, &store) || store.load_state() != LoadState::Done || store.row_count() != 1) {
+        return UINT64_MAX;
+    }
+    const StrView v = store.cell(0, 0).text;
+    uint64_t n = 0;
+    for (uint32_t i = 0; i < v.len; i++) {
+        n = n * 10 + static_cast<uint64_t>(v.ptr[i] - '0');
+    }
+    store.release();
+    return n;
+}
+
+static void test_mysql() {
+    const bool available = MysqlSource::available();
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!available || url == nullptr || *url == '\0') {
+        std::printf("mysql: skipped (available=%d)\n", available ? 1 : 0);
+        return;
+    }
+    MysqlSource my;
+    TableStore store;
+
+    char sql[2048];
+    std::snprintf(sql, sizeof sql,
+                  "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n + 10000 * e.n + 1 AS id, MD5(a.n + 10 * b.n) AS h "
+                  "FROM %s a, %s b, %s c, %s d, %s e ORDER BY id",
+                  kDigits, kDigits, kDigits, kDigits, kDigits);
+    CHECK(run_mysql(my, url, sql, &store));
+    CHECK(store.load_state() == LoadState::Done);
+    CHECK(store.row_count() == 100000 && store.column_count() == 2);
+    CHECK(store.column(0).kind == CellKind::Integer && store.column(1).kind == CellKind::Text);
+    CHECK(eq(store.column(0).name, "id") && eq(store.column(1).name, "h"));
+    CHECK(eq(store.cell(0, 0).text, "1") && eq(store.cell(99999, 0).text, "100000"));
+    CHECK(store.cell(5, 1).text.len == 32);
+    std::printf("mysql: streamed 100000 rows\n");
+
+    CHECK(run_mysql(my, url,
+                    "SELECT 7 AS i, 2.5 AS d, CAST(1 AS DOUBLE) AS f, 'h\xC3\xA9llo' AS t, x'00ff10' AS b, NULL AS n, "
+                    "CAST('{\"a\": 1}' AS JSON) AS j, b'101' AS bits",
+                    &store));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 1 && store.column_count() == 8);
+    CHECK(store.column(0).kind == CellKind::Integer && store.column(1).kind == CellKind::Real);
+    CHECK(store.column(2).kind == CellKind::Real && store.column(3).kind == CellKind::Text);
+    CHECK(store.column(4).kind == CellKind::Blob && store.column(6).kind == CellKind::Text);
+    CHECK(store.column(7).kind == CellKind::Blob);
+    CHECK(eq(store.cell(0, 3).text, "h\xC3\xA9llo") && eq_bytes(store.cell(0, 4).text, "\x00\xff\x10", 3));
+    CHECK(store.cell(0, 5).kind == CellKind::Null && eq(store.cell(0, 6).text, "{\"a\": 1}"));
+
+    CHECK(run_mysql(my, url,
+                    "CREATE TEMPORARY TABLE rova_kinds (tx TEXT, bl BLOB, vb VARBINARY(4), vc VARCHAR(4)); "
+                    "INSERT INTO rova_kinds VALUES ('text', x'0001', x'02', 'abc'); "
+                    "SELECT tx, bl, vb, vc FROM rova_kinds",
+                    &store));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 1 && store.column_count() == 4);
+    CHECK(store.column(0).kind == CellKind::Text && store.column(1).kind == CellKind::Blob);
+    CHECK(store.column(2).kind == CellKind::Blob && store.column(3).kind == CellKind::Text);
+    CHECK(eq_bytes(store.cell(0, 1).text, "\x00\x01", 2) && eq(store.cell(0, 3).text, "abc"));
+
+    CHECK(run_mysql(my, url, "SET @x := 5; SELECT @x + 1 AS y; SELECT 'other width', 2", &store));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 1 && eq(store.cell(0, 0).text, "6"));
+    CHECK(run_mysql(my, url, "SELECT 1 AS a; SELECT x'00ff10' AS a", &store));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 2 && store.column(0).kind == CellKind::Integer);
+    CHECK(store.cell(0, 0).kind == CellKind::Integer && store.cell(1, 0).kind == CellKind::Blob);
+    CHECK(eq_bytes(store.cell(1, 0).text, "\x00\xff\x10", 3));
+
+    CHECK(run_mysql(my, url, "UPDATE nothing_here SET x = 1", &store));
+    CHECK(store.load_state() == LoadState::Failed && std::strstr(store.status_message().ptr, "nothing_here") != nullptr);
+    CHECK(run_mysql(my, url, "SELEC 1", &store));
+    CHECK(store.load_state() == LoadState::Failed && std::strstr(store.status_message().ptr, "SQL syntax") != nullptr);
+    CHECK(run_mysql(my, url, "DO 1", &store));
+    CHECK(store.load_state() == LoadState::Done && store.row_count() == 0 && store.column_count() == 0);
+
+    char wrong[512];
+    const char* at = std::strrchr(url, '@');
+    const char* scheme_end = std::strstr(url, "://");
+    if (at != nullptr && scheme_end != nullptr) {
+        const char* user_end = scheme_end + 3;
+        while (user_end < at && *user_end != ':') {
+            user_end++;
+        }
+        std::snprintf(wrong, sizeof wrong, "%.*s:not-the-password%s", static_cast<int>(user_end - url), url, at);
+        CHECK(run_mysql(my, wrong, "SELECT 1", &store));
+        CHECK(store.load_state() == LoadState::Failed);
+        CHECK(std::strstr(store.status_message().ptr, "Access denied") != nullptr);
+        CHECK(std::strstr(store.status_message().ptr, "not-the-password") == nullptr);
+    }
+
+    std::snprintf(g_sleep_sql, sizeof g_sleep_sql, "SELECT SLEEP(30) /* rova-test-%d */", static_cast<int>(getpid()));
+    std::snprintf(g_lost_marker, sizeof g_lost_marker, "/* rova-lost-connection-%d */", static_cast<int>(getpid()));
+    const char* sleep_sql = g_sleep_sql;
+    const useconds_t delays[] = {0, 1000, 5000, 20000, 300000};
+    for (useconds_t delay : delays) {
+        CHECK(my.query_async(url, StrView{sleep_sql, static_cast<uint32_t>(std::strlen(sleep_sql))}, &store));
+        usleep(delay);
+        const double ms = cancel_ms_of(my);
+        CHECK(ms < 1500);
+        CHECK(!my.loading());
+        CHECK(store.load_state() == LoadState::Cancelled);
+        std::printf("mysql: cancel after %u us took %.1f ms\n", static_cast<unsigned>(delay), ms);
+    }
+    usleep(200000);
+    CHECK(count_sleepers(url) == 0);
+
+    std::snprintf(sql, sizeof sql, "SELECT a.n, REPEAT('x', 40) FROM %s a, %s b, %s c, %s d, %s e, %s f", kDigits,
+                  kDigits, kDigits, kDigits, kDigits, kDigits);
+    CHECK(my.query_async(url, StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+    for (int i = 0; i < 5000 && store.row_count() == 0; i++) {
+        usleep(1000);
+    }
+    CHECK(store.row_count() > 0);
+    const double stream_ms = cancel_ms_of(my);
+    CHECK(stream_ms < 500);
+    CHECK(store.load_state() == LoadState::Cancelled && store.rows_appended() < 1000000);
+    std::printf("mysql: cancel while streaming took %.1f ms after %llu rows\n", stream_ms,
+                static_cast<unsigned long long>(store.rows_appended()));
+
+    // A statement that fails after rows were sent must show the server's error.
+    std::snprintf(sql, sizeof sql,
+                  "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n AS v, JSON_EXTRACT(IF(a.n + 10 * b.n + 100 * c.n + "
+                  "1000 * d.n < 6000, '{\"a\": 1}', 'oops'), '$.a') AS j FROM %s a, %s b, %s c, %s d",
+                  kDigits, kDigits, kDigits, kDigits);
+    CHECK(run_mysql(my, url, sql, &store));
+    CHECK(store.load_state() == LoadState::Failed && store.rows_appended() > 0);
+    CHECK(std::strstr(store.status_message().ptr, "Invalid JSON") != nullptr);
+    std::printf("mysql: error after %llu rows: %.*s\n", static_cast<unsigned long long>(store.rows_appended()),
+                static_cast<int>(store.status_message().len), store.status_message().ptr);
+
+    std::snprintf(sql, sizeof sql,
+                  "SELECT %s a.n, REPEAT('x', 200), SLEEP(0.001) FROM %s a, %s b, %s c, %s d", g_lost_marker,
+                  kDigits, kDigits, kDigits, kDigits);
+    CHECK(my.query_async(url, StrView{sql, static_cast<uint32_t>(std::strlen(sql))}, &store));
+    for (int i = 0; i < 5000 && store.row_count() == 0; i++) {
+        usleep(1000);
+    }
+    CHECK(store.row_count() > 0);
+    {
+        MysqlSource killer;
+        TableStore found;
+        char find_sql[256];
+        std::snprintf(find_sql, sizeof find_sql,
+                      "SELECT ID FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT %s%%'", g_lost_marker);
+        CHECK(run_mysql(killer, url, find_sql, &found));
+        CHECK(found.load_state() == LoadState::Done && found.row_count() == 1);
+        if (found.row_count() == 1) {
+            const StrView id = found.cell(0, 0).text;
+            char kill_sql[64];
+            std::snprintf(kill_sql, sizeof kill_sql, "KILL %.*s", static_cast<int>(id.len), id.ptr);
+            CHECK(run_mysql(killer, url, kill_sql, &found));
+            CHECK(found.load_state() == LoadState::Done);
+        }
+        found.release();
+    }
+    CHECK(wait_done(my, 30000));
+    CHECK(store.load_state() == LoadState::Failed);
+    CHECK(std::strstr(store.status_message().ptr, "Lost connection") != nullptr);
+    std::printf("mysql: connection killed after %llu rows: %.*s\n",
+                static_cast<unsigned long long>(store.rows_appended()), static_cast<int>(store.status_message().len),
+                store.status_message().ptr);
+
+    // localhost with a port is TCP, falls back from ::1 when needed, and the cancel's KILL follows that address.
+    const char* loopback = std::strstr(url, "@127.0.0.1:");
+    if (loopback != nullptr) {
+        char local_url[512];
+        std::snprintf(local_url, sizeof local_url, "%.*s@localhost:%s", static_cast<int>(loopback - url), url,
+                      loopback + std::strlen("@127.0.0.1:"));
+        CHECK(run_mysql(my, local_url, "SELECT HOST FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID()",
+                        &store));
+        CHECK(store.load_state() == LoadState::Done && store.row_count() == 1);
+        const StrView host = store.cell(0, 0).text;
+        CHECK(std::memchr(host.ptr, ':', host.len) != nullptr);
+        CHECK(my.query_async(local_url, StrView{sleep_sql, static_cast<uint32_t>(std::strlen(sleep_sql))}, &store));
+        usleep(300000);
+        const double ms = cancel_ms_of(my);
+        CHECK(ms < 1500 && store.load_state() == LoadState::Cancelled);
+        usleep(200000);
+        CHECK(count_sleepers(url) == 0);
+        std::printf("mysql: localhost with a port connected over TCP, cancel took %.1f ms\n", ms);
+    }
+
+    const char* socket_url = std::getenv("ROVA_TEST_MYSQL_SOCKET_URL");
+    if (socket_url != nullptr && *socket_url != '\0') {
+        CHECK(run_mysql(my, socket_url, "SELECT CURRENT_USER() AS who", &store));
+        CHECK(store.load_state() == LoadState::Done && store.row_count() == 1);
+        std::printf("mysql: socket URL ok\n");
+    }
+    store.release();
+}
+
+int main() {
+    // A connection that falls back to the client's default socket must never reach a developer's own server.
+    setenv("MYSQL_UNIX_PORT", "/nonexistent/rova-core-tests.sock", 1);
+    test_arena();
+    test_text();
+    test_procedural();
+    test_materialized();
+    test_sqlite();
+    test_sqlite_internal_tables();
+    test_pg_cancel_during_connect();
+    test_pg();
+    test_mysql_url();
+    test_connection_url();
+    test_mysql_cancel_during_connect();
+    test_mysql();
+    std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

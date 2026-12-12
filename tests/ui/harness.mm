@@ -1,0 +1,1300 @@
+// Drives Rova's connection and Run SQL sheets from inside the app, so it needs no Accessibility permission.
+// scripts/ui_harness.sh injects it with DYLD_INSERT_LIBRARIES; its usage text lists the scenarios and variables.
+#import <Cocoa/Cocoa.h>
+#import <Security/Security.h>
+#import <objc/message.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
+#include "app_state.hpp"
+
+typedef BOOL (^Step)(void);
+typedef NSDictionary<NSString*, NSString*> Server;
+
+static NSMutableArray<Step>* gSteps;
+static NSMutableArray<NSString*>* gNames;
+static NSUInteger gIndex;
+static int gTries;
+static int gWait;
+static int gFailures;
+static int gSkipped;
+static NSString* gDir;
+static NSMutableDictionary* gVars;
+
+static NSString* const kWrongPassword = @"rova-ui-wrong-password";
+
+static void say(NSString* format, ...) NS_FORMAT_FUNCTION(1, 2);
+
+static void say(NSString* format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString* line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    printf("H %s\n", line.UTF8String);
+    fflush(stdout);
+    FILE* log = fopen([gDir stringByAppendingPathComponent:@"harness.log"].fileSystemRepresentation, "a");
+    if (log) {
+        fprintf(log, "H %s\n", line.UTF8String);
+        fclose(log);
+    }
+}
+
+static void expect(BOOL ok, NSString* what) {
+    if (!ok) {
+        gFailures++;
+    }
+    say(@"%@ %@", ok ? @"PASS" : @"FAIL", what);
+}
+
+static void skip(NSString* what, NSString* why) {
+    gSkipped++;
+    say(@"SKIP %@ (%@)", what, why);
+}
+
+static void add(NSString* name, Step step) {
+    [gNames addObject:name];
+    [gSteps addObject:step];
+}
+
+// Runs the current step every 50 ms until it returns YES; a step that waits 30 s ends the run.
+static void pump(void) {
+    if (gIndex >= gSteps.count) {
+        say(@"DONE failures=%d skipped=%d", gFailures, gSkipped);
+        exit(gFailures ? 1 : 0);
+    }
+    if (gSteps[gIndex]()) {
+        gIndex++;
+        gTries = 0;
+    } else if (++gTries > 600) {
+        say(@"TIMEOUT in step %@", gNames[gIndex]);
+        exit(3);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        pump();
+    });
+}
+
+static BOOL ticks(int count) {
+    if (++gWait < count) {
+        return NO;
+    }
+    gWait = 0;
+    return YES;
+}
+
+static NSView* find(NSView* root, NSString* identifier) {
+    if ([root.identifier isEqualToString:identifier]) {
+        return root;
+    }
+    for (NSView* child in root.subviews) {
+        NSView* found = find(child, identifier);
+        if (found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+static NSButton* buttonTitled(NSView* root, NSString* title) {
+    if ([root isKindOfClass:[NSButton class]] && [((NSButton*)root).title isEqualToString:title]) {
+        return (NSButton*)root;
+    }
+    for (NSView* child in root.subviews) {
+        NSButton* found = buttonTitled(child, title);
+        if (found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+static NSWindow* mainWindow(void) {
+    for (NSWindow* window in NSApp.windows) {
+        if ([NSStringFromClass([window.contentView class]) isEqualToString:@"RovaGridView"]) {
+            return window;
+        }
+    }
+    return nil;
+}
+
+static NSWindow* sheetNamed(NSString* identifier) {
+    NSWindow* sheet = mainWindow().attachedSheet;
+    return [sheet.identifier isEqualToString:identifier] ? sheet : nil;
+}
+
+static id control(NSString* identifier) {
+    NSWindow* sheet = mainWindow().attachedSheet;
+    return sheet ? find(sheet.contentView, identifier) : nil;
+}
+
+static void click(NSString* identifier) {
+    [(NSButton*)control(identifier) performClick:nil];
+}
+
+static void typeInto(NSString* identifier, NSString* text) {
+    NSWindow* sheet = mainWindow().attachedSheet;
+    NSTextField* field = control(identifier);
+    [sheet makeFirstResponder:field];
+    NSTextView* editor = (NSTextView*)[sheet fieldEditor:YES forObject:field];
+    [editor selectAll:nil];
+    [editor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+
+static void endEditing(void) {
+    [mainWindow().attachedSheet makeFirstResponder:nil];
+}
+
+static void choosePopup(NSString* identifier, NSString* title) {
+    NSPopUpButton* popup = control(identifier);
+    [popup selectItemWithTitle:title];
+    [NSApp sendAction:popup.action to:popup.target from:popup];
+}
+
+static NSString* statusText(void) {
+    return [control(@"connections.status") stringValue] ?: @"";
+}
+
+static BOOL settled(void) {
+    NSString* status = statusText();
+    return status.length > 0 && ![status hasPrefix:@"Testing"] && ![status hasPrefix:@"Connecting"];
+}
+
+static BOOL menuAction(NSString* menuTitle, NSString* itemTitle) {
+    NSMenu* menu = [NSApp.mainMenu itemWithTitle:menuTitle].submenu;
+    [menu update];
+    NSInteger index = [menu indexOfItemWithTitle:itemTitle];
+    if (index < 0) {
+        say(@"no menu item %@ > %@", menuTitle, itemTitle);
+        return NO;
+    }
+    if (![menu itemAtIndex:index].isEnabled) {
+        say(@"menu item disabled %@ > %@", menuTitle, itemTitle);
+        return NO;
+    }
+    [menu performActionForItemAtIndex:index];
+    return YES;
+}
+
+static NSEvent* returnEvent(NSEventType type, NSWindow* window, NSEventModifierFlags modifiers) {
+    return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:modifiers
+                           timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil
+                          characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+}
+
+static void pressEscape(NSWindow* window) {
+    say(@"Esc sent to %@ (app active %d, key window %@)", window.identifier, NSApp.isActive, NSApp.keyWindow.identifier);
+    NSEvent* (^escape)(NSEventType) = ^NSEvent*(NSEventType type) {
+        return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
+                               timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                                 context:nil characters:@"\e" charactersIgnoringModifiers:@"\e" isARepeat:NO keyCode:53];
+    };
+    if (NSApp.keyWindow == window) {
+        [NSApp postEvent:escape(NSEventTypeKeyDown) atStart:NO];
+        [NSApp postEvent:escape(NSEventTypeKeyUp) atStart:NO];
+    } else {
+        [window sendEvent:escape(NSEventTypeKeyDown)];
+    }
+}
+
+// A key window gets the key through the event queue like a real key press, so AppKit also sees it as the current
+// event; without one the event can only go to the window directly.
+static void pressReturn(NSWindow* window, NSEventModifierFlags modifiers) {
+    say(@"Return sent to %@ (app active %d, key window %@)", window.identifier, NSApp.isActive, NSApp.keyWindow.identifier);
+    if (NSApp.keyWindow == window) {
+        [NSApp postEvent:returnEvent(NSEventTypeKeyDown, window, modifiers) atStart:NO];
+        [NSApp postEvent:returnEvent(NSEventTypeKeyUp, window, modifiers) atStart:NO];
+    } else if (modifiers) {
+        [window performKeyEquivalent:returnEvent(NSEventTypeKeyDown, window, modifiers)];
+    } else {
+        [window sendEvent:returnEvent(NSEventTypeKeyDown, window, modifiers)];
+    }
+}
+
+static NSUInteger listCount(void) {
+    return [[control(@"connections.list") valueForKey:@"items"] count];
+}
+
+static void selectRowNamed(NSString* name) {
+    NSView* list = control(@"connections.list");
+    NSArray* items = [list valueForKey:@"items"];
+    NSUInteger index = [items indexOfObjectPassingTest:^BOOL(id item, NSUInteger, BOOL*) {
+        return [[item valueForKey:@"name"] isEqual:name];
+    }];
+    id delegate = [list valueForKey:@"delegate"];
+    ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(delegate, sel_registerName("connectionList:didSelect:"), list,
+                                                     (NSInteger)index);
+}
+
+// Writes the in-app renders; with ROVA_UI_CAPTURE=1 the runner also captures the window with screencapture.
+static void shoot(NSWindow* window, NSString* name) {
+    if (!window) {
+        say(@"shot %@: no window", name);
+        return;
+    }
+    const char* capture = getenv("ROVA_UI_CAPTURE");
+    if (capture && !strcmp(capture, "1")) {
+        NSString* request = [gDir stringByAppendingPathComponent:@"shot.req"];
+        NSString* ack = [gDir stringByAppendingPathComponent:@"shot.ack"];
+        [[NSFileManager defaultManager] removeItemAtPath:ack error:nil];
+        NSString* line = [NSString stringWithFormat:@"%@ %ld\n", name, (long)window.windowNumber];
+        [line writeToFile:request atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSDate* until = [NSDate dateWithTimeIntervalSinceNow:10];
+        while (![[NSFileManager defaultManager] fileExistsAtPath:ack] && until.timeIntervalSinceNow > 0) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:ack error:nil];
+    }
+    NSView* view = window.contentView;
+    [view displayIfNeeded];
+    NSBitmapImageRep* views = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:views];
+    [[views representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:[gDir stringByAppendingPathComponent:[name stringByAppendingString:@"-views.png"]] atomically:YES];
+    // The layer tree render also shows controls that draw through their layers.
+    CGFloat scale = window.backingScaleFactor > 0 ? window.backingScaleFactor : 2;
+    size_t width = (size_t)(view.bounds.size.width * scale);
+    size_t height = (size_t)(view.bounds.size.height * scale);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context =
+        CGBitmapContextCreate(NULL, width, height, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGContextSetFillColorWithColor(context, (window.backgroundColor ?: NSColor.windowBackgroundColor).CGColor);
+    CGContextFillRect(context, CGRectMake(0, 0, width, height));
+    CGContextScaleCTM(context, scale, scale);
+    if (view.layer.geometryFlipped || view.isFlipped) {
+        CGContextTranslateCTM(context, 0, view.bounds.size.height);
+        CGContextScaleCTM(context, 1, -1);
+    }
+    [view.layer renderInContext:context];
+    CGImageRef image = CGBitmapContextCreateImage(context);
+    NSBitmapImageRep* layers = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    [[layers representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:[gDir stringByAppendingPathComponent:[name stringByAppendingString:@"-layers.png"]] atomically:YES];
+    CGImageRelease(image);
+    CGContextRelease(context);
+    CGColorSpaceRelease(space);
+    say(@"shot %@ window %ld", name, (long)window.windowNumber);
+}
+
+static NSString* storePath(void) {
+    return @(getenv("ROVA_CONNECTIONS_FILE"));
+}
+
+static NSDictionary* storeFile(void) {
+    NSData* data = [NSData dataWithContentsOfFile:storePath()];
+    return data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil] : nil;
+}
+
+static NSUInteger savedCount(void) {
+    return [storeFile()[@"connections"] count];
+}
+
+static NSDictionary* storedNamed(NSString* name) {
+    for (NSDictionary* connection in storeFile()[@"connections"]) {
+        if ([connection[@"name"] isEqual:name]) {
+            return connection;
+        }
+    }
+    return nil;
+}
+
+// Short texts only count as whole values, so a short password does not match unrelated strings.
+static BOOL plistHolds(id node, NSString* text) {
+    if ([node isKindOfClass:[NSString class]]) {
+        return [node isEqualToString:text] || (text.length >= 8 && [node containsString:text]);
+    }
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        for (id key in node) {
+            if (plistHolds(key, text) || plistHolds(node[key], text)) {
+                return YES;
+            }
+        }
+    }
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id value in node) {
+            if (plistHolds(value, text)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+// Attributes only, so reading them never asks for Keychain access.
+static NSDictionary* keychainItem(id account) {
+    if (![account isKindOfClass:[NSString class]] || ![account length]) {
+        return nil;
+    }
+    NSDictionary* query = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                            (__bridge id)kSecAttrService: @(getenv("ROVA_KEYCHAIN_SERVICE")),
+                            (__bridge id)kSecAttrAccount: account,
+                            (__bridge id)kSecReturnAttributes: @YES};
+    CFTypeRef found = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &found) != errSecSuccess) {
+        return nil;
+    }
+    return (__bridge_transfer NSDictionary*)found;
+}
+
+static rova::TableStore& dbStore(void) {
+    return rova::app().session.tab(rova::kDatabaseTab).store;
+}
+
+static NSString* columnName(uint32_t col) {
+    if (col >= dbStore().column_count()) {
+        return @"";
+    }
+    rova::StrView name = dbStore().column(col).name;
+    return [[NSString alloc] initWithBytes:name.ptr length:name.len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSString* cellText(uint64_t row, uint32_t col) {
+    if (row >= dbStore().row_count() || col >= dbStore().column_count()) {
+        return @"";
+    }
+    rova::StrView value = dbStore().cell(row, col).text;
+    return [[NSString alloc] initWithBytes:value.ptr length:value.len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static BOOL loaded(void) {
+    rova::LoadState state = dbStore().load_state();
+    return !rova::app().session.busy() && (state == rova::LoadState::Done || state == rova::LoadState::Failed);
+}
+
+static BOOL listsTables(void) {
+    return dbStore().load_state() == rova::LoadState::Done &&
+           [columnName(1) caseInsensitiveCompare:@"table_name"] == NSOrderedSame;
+}
+
+static NSMutableDictionary<NSString*, NSString*>* emptyServer(void) {
+    return [@{@"host": @"", @"port": @"", @"user": @"", @"password": @"", @"database": @"", @"socket": @"",
+              @"ssl": @""} mutableCopy];
+}
+
+// postgresql:// or mysql:// URL; user, password and path come percent-decoded.
+static Server* serverFromUrl(NSString* text) {
+    NSURLComponents* url = [NSURLComponents componentsWithString:text];
+    if (!url.scheme.length) {
+        return nil;
+    }
+    NSMutableDictionary<NSString*, NSString*>* server = emptyServer();
+    server[@"host"] = url.host ?: @"";
+    server[@"port"] = url.port ? url.port.stringValue : @"";
+    server[@"user"] = url.user ?: @"";
+    server[@"password"] = url.password ?: @"";
+    NSString* path = url.path ?: @"";
+    server[@"database"] = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
+    for (NSURLQueryItem* item in url.queryItems) {
+        NSString* value = item.value ?: @"";
+        if ([item.name isEqualToString:@"host"]) {
+            server[@"host"] = value;
+        } else if ([item.name isEqualToString:@"socket"]) {
+            server[@"socket"] = value;
+        } else if ([item.name isEqualToString:@"ssl-mode"] || [item.name isEqualToString:@"sslmode"]) {
+            server[@"ssl"] = value.lowercaseString;
+        }
+    }
+    return server;
+}
+
+// libpq conninfo: a URI, or key=value pairs whose values may be single quoted, with backslash escapes.
+static Server* serverFromConninfo(NSString* text) {
+    if ([text hasPrefix:@"postgresql://"] || [text hasPrefix:@"postgres://"]) {
+        return serverFromUrl(text);
+    }
+    NSDictionary* fields = @{@"host": @"host", @"hostaddr": @"hostaddr", @"port": @"port", @"user": @"user",
+                             @"password": @"password", @"dbname": @"database", @"sslmode": @"ssl"};
+    NSMutableDictionary<NSString*, NSString*>* server = emptyServer();
+    const char* p = text.UTF8String;
+    while (true) {
+        while (isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char* key = p;
+        while (*p && *p != '=' && !isspace((unsigned char)*p)) {
+            p++;
+        }
+        NSString* name = [[NSString alloc] initWithBytes:key length:(NSUInteger)(p - key) encoding:NSUTF8StringEncoding];
+        while (isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (*p != '=') {
+            return nil;
+        }
+        p++;
+        while (isspace((unsigned char)*p)) {
+            p++;
+        }
+        BOOL quoted = *p == '\'';
+        if (quoted) {
+            p++;
+        }
+        NSMutableData* value = [NSMutableData data];
+        while (*p && (quoted ? *p != '\'' : !isspace((unsigned char)*p))) {
+            if (*p == '\\' && p[1]) {
+                p++;
+            }
+            [value appendBytes:p length:1];
+            p++;
+        }
+        if (quoted) {
+            if (*p != '\'') {
+                return nil;
+            }
+            p++;
+        }
+        NSString* field = name ? fields[name] : nil;
+        NSString* decoded = [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding];
+        if (field && decoded) {
+            server[field] = decoded;
+        }
+    }
+    if (!server[@"host"].length && server[@"hostaddr"].length) {
+        server[@"host"] = server[@"hostaddr"];
+    }
+    [server removeObjectForKey:@"hostaddr"];
+    return server;
+}
+
+// Never prints the value: it may hold a password.
+static Server* serverFromEnv(const char* variable, BOOL mysql) {
+    const char* raw = getenv(variable);
+    if (!raw || !*raw) {
+        return nil;
+    }
+    NSString* text = [NSString stringWithUTF8String:raw];
+    Server* server = text ? (mysql ? serverFromUrl(text) : serverFromConninfo(text)) : nil;
+    if (!server) {
+        say(@"%s cannot be read", variable);
+        exit(2);
+    }
+    return server;
+}
+
+static void fillServer(Server* server) {
+    typeInto(@"connections.host", server[@"host"]);
+    typeInto(@"connections.port", server[@"port"]);
+    typeInto(@"connections.user", server[@"user"]);
+    typeInto(@"connections.password", server[@"password"]);
+    typeInto(@"connections.database", server[@"database"]);
+    if (server[@"socket"].length) {
+        typeInto(@"connections.socket", server[@"socket"]);
+    }
+    if (server[@"ssl"].length && [control(@"connections.ssl") itemWithTitle:server[@"ssl"]]) {
+        choosePopup(@"connections.ssl", server[@"ssl"]);
+    }
+}
+
+static BOOL savedMatches(NSDictionary* saved, Server* server) {
+    return [saved[@"host"] isEqual:server[@"host"]] && [saved[@"user"] isEqual:server[@"user"]] &&
+           [saved[@"database"] isEqual:server[@"database"]] && [saved[@"port"] intValue] == server[@"port"].intValue;
+}
+
+// Accepts connections into the kernel backlog and never answers, so a Test against it stays busy.
+static int silentPort(void) {
+    static int port = 0;
+    if (port) {
+        return port;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {};
+    address.sin_len = sizeof address;
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof address;
+    if (fd < 0 || bind(fd, (struct sockaddr*)&address, sizeof address) != 0 || listen(fd, 16) != 0 ||
+        getsockname(fd, (struct sockaddr*)&address, &length) != 0) {
+        say(@"could not open a silent listener");
+        exit(2);
+    }
+    port = ntohs(address.sin_port);
+    return port;
+}
+
+// Deletes every saved connection through the sheet, confirming each alert; YES once the file lists none.
+static BOOL deleteAll(void) {
+    NSWindow* sheet = sheetNamed(@"connections.sheet");
+    if (!sheet) {
+        return NO;
+    }
+    if (sheet.attachedSheet) {
+        [buttonTitled(sheet.attachedSheet.contentView, @"Delete") performClick:nil];
+        return NO;
+    }
+    if (statusText().length) {
+        say(@"status: %@", statusText());
+    }
+    if (savedCount() == 0) {
+        return YES;
+    }
+    say(@"deleting %@", [control(@"connections.name") stringValue]);
+    click(@"connections.remove");
+    return NO;
+}
+
+static void addCloseSheet(void) {
+    add(@"close", ^BOOL {
+        click(@"connections.close");
+        expect(mainWindow().attachedSheet == nil, @"Close ends the sheet");
+        return YES;
+    });
+}
+
+static void addCleanup(void) {
+    add(@"manage for cleanup", ^BOOL {
+        gVars[@"ids"] = [storeFile()[@"connections"] valueForKey:@"id"] ?: @[];
+        return menuAction(@"File", @"Manage Connections…");
+    });
+    add(@"delete all", ^BOOL {
+        return deleteAll();
+    });
+    add(@"verify cleanup", ^BOOL {
+        say(@"deleted %lu saved connections", (unsigned long)[gVars[@"ids"] count]);
+        for (id identifier in gVars[@"ids"]) {
+            expect(keychainItem(identifier) == nil, [NSString stringWithFormat:@"Keychain item removed for %@", identifier]);
+        }
+        expect(savedCount() == 0, @"no saved connections left");
+        return YES;
+    });
+    addCloseSheet();
+}
+
+static void addCreate(Server* pg, Server* my) {
+    NSString* sqlitePath = @(getenv("ROVA_UI_SQLITE") ?: "");
+    NSString* pgPassword = pg[@"password"];
+    BOOL hasPassword = pgPassword.length > 0;
+    gVars[@"pg_checks_password"] = @NO;
+    add(@"menu new connection", ^BOOL {
+        return menuAction(@"File", @"New Connection…");
+    });
+    add(@"sheet appears", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"connections.sheet");
+        if (!sheet.isVisible) {
+            return NO;
+        }
+        expect([[control(@"connections.name") stringValue] isEqual:@"New Connection"], @"new connection has the default name");
+        expect([[control(@"connections.kind") titleOfSelectedItem] isEqual:@"PostgreSQL"], @"new connection is PostgreSQL");
+        expect([[control(@"connections.sql") string] containsString:@"information_schema.tables"], @"default query lists tables");
+        expect(savedCount() == 0, @"nothing is saved before an edit");
+        expect([control(@"connections.socket") isHiddenOrHasHiddenAncestor], @"socket row hidden for PostgreSQL");
+        expect([control(@"connections.path") isHiddenOrHasHiddenAncestor], @"file row hidden for PostgreSQL");
+        expect(sheet.firstResponder == [sheet fieldEditor:NO forObject:control(@"connections.name")], @"name field has focus");
+        return YES;
+    });
+    add(@"let it draw", ^BOOL {
+        return ticks(10);
+    });
+    add(@"shot new", ^BOOL {
+        shoot(mainWindow().attachedSheet, @"01_new_connection");
+        return YES;
+    });
+    add(@"fill pg", ^BOOL {
+        typeInto(@"connections.name", @"UI PG");
+        fillServer(pg);
+        endEditing();
+        NSDictionary* saved = storedNamed(@"UI PG");
+        expect(saved != nil, @"PG connection saved after editing");
+        expect(savedMatches(saved, pg) && [saved[@"kind"] isEqual:@"postgresql"], @"PG fields saved");
+        if (hasPassword) {
+            expect([saved[@"savedPassword"] boolValue], @"PG password flagged as saved");
+            expect(!plistHolds(storeFile(), pgPassword), @"password is not in the plist");
+            NSDictionary* item = keychainItem(saved[@"id"]);
+            expect(item != nil, @"PG password is in the Keychain");
+            expect([item[(__bridge id)kSecAttrLabel] isEqual:@"Rova: UI PG"], @"Keychain item is labelled with the connection name");
+            expect([[control(@"connections.password") stringValue] length] == 0 &&
+                       [[control(@"connections.password") placeholderString] isEqual:@"Saved in Keychain"],
+                   @"password field cleared, placeholder says saved");
+            expect(![control(@"connections.forget") isHidden], @"Forget button shown");
+        } else {
+            skip(@"PG password goes to the Keychain, not the plist", @"ROVA_TEST_PG_CONNINFO has no password");
+        }
+        click(@"connections.test");
+        return YES;
+    });
+    add(@"test pg", ^BOOL {
+        if (!settled()) {
+            return NO;
+        }
+        say(@"status: %@", statusText());
+        expect([statusText() hasPrefix:@"Connected · PostgreSQL"], @"Test reports the PostgreSQL version");
+        return YES;
+    });
+    add(@"shot pg", ^BOOL {
+        shoot(mainWindow().attachedSheet, @"02_pg_tested");
+        return YES;
+    });
+    add(@"wrong password", ^BOOL {
+        if (!hasPassword) {
+            skip(@"wrong password is reported", @"ROVA_TEST_PG_CONNINFO has no password");
+            return YES;
+        }
+        typeInto(@"connections.password", kWrongPassword);
+        click(@"connections.test");
+        return YES;
+    });
+    add(@"wrong password result", ^BOOL {
+        if (!hasPassword) {
+            return YES;
+        }
+        if (!settled()) {
+            return NO;
+        }
+        say(@"status: %@", statusText());
+        if ([statusText() hasPrefix:@"Connected"]) {
+            skip(@"wrong password is reported", @"the server accepted a wrong password");
+        } else {
+            expect([statusText() containsString:@"password authentication failed"], @"wrong password is reported");
+            expect([[control(@"connections.status") textColor] isEqual:NSColor.systemRedColor], @"error shown in red");
+            gVars[@"pg_checks_password"] = @YES;
+        }
+        typeInto(@"connections.password", pgPassword);
+        endEditing();
+        return YES;
+    });
+    add(@"add mysql", ^BOOL {
+        click(@"connections.add");
+        expect(listCount() == 2, @"plus adds a second row");
+        choosePopup(@"connections.kind", @"MySQL");
+        expect(![control(@"connections.socket") isHiddenOrHasHiddenAncestor], @"socket row shown for MySQL");
+        expect([[control(@"connections.sql") string] containsString:@"DATABASE()"], @"query switched to the MySQL default");
+        expect([[control(@"connections.port") placeholderString] isEqual:@"3306"], @"MySQL port placeholder");
+        expect([[control(@"connections.ssl") itemTitles] containsObject:@"verify_identity"], @"MySQL SSL modes listed");
+        typeInto(@"connections.name", @"UI MySQL");
+        fillServer(my);
+        endEditing();
+        NSDictionary* saved = storedNamed(@"UI MySQL");
+        expect(saved && savedMatches(saved, my) && [saved[@"kind"] isEqual:@"mysql"], @"MySQL connection saved");
+        click(@"connections.test");
+        return YES;
+    });
+    add(@"test mysql", ^BOOL {
+        if (!settled()) {
+            return NO;
+        }
+        say(@"status: %@", statusText());
+        expect([statusText() hasPrefix:@"Connected · MySQL"], @"Test reports the MySQL version");
+        return YES;
+    });
+    add(@"shot mysql", ^BOOL {
+        shoot(mainWindow().attachedSheet, @"03_mysql_tested");
+        return YES;
+    });
+    add(@"bad port", ^BOOL {
+        id before = storedNamed(@"UI MySQL")[@"port"];
+        typeInto(@"connections.port", @"99999");
+        endEditing();
+        expect([statusText() isEqual:@"Port must be a number from 1 to 65535"], @"bad port is rejected");
+        expect([storedNamed(@"UI MySQL")[@"port"] isEqual:before], @"bad port is not saved");
+        typeInto(@"connections.port", my[@"port"]);
+        endEditing();
+        return YES;
+    });
+    add(@"prune blank", ^BOOL {
+        NSUInteger before = listCount();
+        click(@"connections.add");
+        NSUInteger middle = listCount();
+        click(@"connections.add");
+        expect(middle == before + 1 && listCount() == before + 1, @"an untouched new connection is dropped when another is added");
+        return YES;
+    });
+    add(@"sqlite", ^BOOL {
+        choosePopup(@"connections.kind", @"SQLite");
+        expect([control(@"connections.host") isHiddenOrHasHiddenAncestor] &&
+                   ![control(@"connections.path") isHiddenOrHasHiddenAncestor],
+               @"SQLite shows the file row only");
+        typeInto(@"connections.name", @"UI SQLite");
+        typeInto(@"connections.path", sqlitePath);
+        endEditing();
+        click(@"connections.test");
+        say(@"status: %@", statusText());
+        expect([statusText() hasPrefix:@"Opened "], @"SQLite test opens the file");
+        expect(listCount() == 3, @"three saved connections");
+        return YES;
+    });
+    add(@"shot sqlite", ^BOOL {
+        shoot(mainWindow().attachedSheet, @"04_sqlite");
+        return YES;
+    });
+    add(@"select mysql", ^BOOL {
+        selectRowNamed(@"UI MySQL");
+        expect([[control(@"connections.name") stringValue] isEqual:@"UI MySQL"] &&
+                   [[control(@"connections.host") stringValue] isEqual:my[@"host"]],
+               @"selecting a row loads its fields");
+        NSWindow* sheet = mainWindow().attachedSheet;
+        NSTextView* sql = control(@"connections.sql");
+        [sheet makeFirstResponder:sql];
+        [sql setSelectedRange:NSMakeRange(sql.string.length, 0)];
+        gVars[@"sql_length"] = @(sql.string.length);
+        pressReturn(sheet, 0);
+        return YES;
+    });
+    add(@"return in query", ^BOOL {
+        if (!ticks(10)) {
+            return NO;
+        }
+        NSTextView* sql = control(@"connections.sql");
+        NSUInteger before = [gVars[@"sql_length"] unsignedIntegerValue];
+        BOOL attached = sheetNamed(@"connections.sheet") != nil;
+        say(@"after Return in the query: attached %d, length %lu -> %lu", attached, (unsigned long)before,
+            (unsigned long)sql.string.length);
+        expect(attached && ![statusText() hasPrefix:@"Connecting"], @"Return in the query does not connect");
+        if (!attached) {
+            return YES;
+        }
+        expect(sql.string.length == before + 1, @"Return in the query inserts a newline");
+        if (sql.string.length > before) {
+            [sql insertText:@"" replacementRange:NSMakeRange(before, sql.string.length - before)];
+        }
+        [mainWindow().attachedSheet makeFirstResponder:control(@"connections.name")];
+        pressReturn(mainWindow().attachedSheet, 0);
+        return YES;
+    });
+    add(@"return connects", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            gWait = 0;
+            if (![gVars[@"connect_clicked"] boolValue]) {
+                expect(YES, @"Return in a field connects and closes the sheet");
+            }
+            say(@"title: %@", mainWindow().title);
+            expect([mainWindow().title isEqual:@"Rova · UI MySQL"], @"window title names the connection");
+            return YES;
+        }
+        if ([statusText() hasPrefix:@"Connecting"] || [gVars[@"connect_clicked"] boolValue] || ++gWait < 40) {
+            return NO;
+        }
+        gWait = 0;
+        say(@"sheet still open after Return, status '%@'", statusText());
+        if (NSApp.isActive) {
+            expect(NO, @"Return in a field connects and closes the sheet");
+        } else {
+            skip(@"Return in a field connects and closes the sheet", @"the app is not active");
+        }
+        gVars[@"connect_clicked"] = @YES;
+        click(@"connections.connect");
+        return NO;
+    });
+    add(@"let rows arrive", ^BOOL {
+        if (!loaded()) {
+            return NO;
+        }
+        say(@"grid: %llu rows, columns %@, %@", (unsigned long long)dbStore().row_count(), columnName(0), columnName(1));
+        expect(listsTables(), @"MySQL table list query ran");
+        return YES;
+    });
+    add(@"shot mysql grid", ^BOOL {
+        shoot(mainWindow(), @"05_mysql_grid");
+        return YES;
+    });
+    add(@"run sql menu", ^BOOL {
+        return menuAction(@"Query", @"Run SQL…");
+    });
+    add(@"run sql", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"sql.sheet");
+        if (!sheet) {
+            return NO;
+        }
+        NSTextView* text = (NSTextView*)find(sheet.contentView, @"sql.text");
+        expect([text.string containsString:@"DATABASE()"], @"Run SQL starts from the current query");
+        [text insertText:@"SELECT 1 AS id, 'Lan' AS name, 'Hà Nội' AS city UNION ALL SELECT 2, 'Minh', 'Đà Nẵng' "
+                         @"UNION ALL SELECT 3, 'Chi', 'Huế' ORDER BY id"
+            replacementRange:NSMakeRange(0, text.string.length)];
+        return YES;
+    });
+    add(@"shot run sql", ^BOOL {
+        if (!ticks(6)) {
+            return NO;
+        }
+        shoot(sheetNamed(@"sql.sheet"), @"06_run_sql");
+        return YES;
+    });
+    add(@"cmd return", ^BOOL {
+        pressReturn(sheetNamed(@"sql.sheet"), NSEventModifierFlagCommand);
+        return YES;
+    });
+    add(@"cmd return runs", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"sql.sheet");
+        if (!sheet) {
+            gWait = 0;
+            expect(YES, @"Cmd+Return runs the query");
+            return YES;
+        }
+        if (!ticks(20)) {
+            return NO;
+        }
+        if (NSApp.isActive) {
+            expect(NO, @"Cmd+Return runs the query");
+        } else {
+            skip(@"Cmd+Return runs the query", @"the app is not active");
+        }
+        [(NSButton*)find(sheet.contentView, @"sql.run") performClick:nil];
+        return YES;
+    });
+    add(@"let sql rows arrive", ^BOOL {
+        if (!loaded()) {
+            return NO;
+        }
+        say(@"grid: %llu rows, cell(1,2) %@", (unsigned long long)dbStore().row_count(), cellText(1, 2));
+        expect(dbStore().row_count() == 3 && [cellText(1, 2) isEqualToString:@"Đà Nẵng"], @"Run SQL result is in the grid");
+        return YES;
+    });
+    add(@"shot sql grid", ^BOOL {
+        shoot(mainWindow(), @"07_sql_result");
+        return YES;
+    });
+    add(@"connect to pg", ^BOOL {
+        NSMenu* file = [NSApp.mainMenu itemWithTitle:@"File"].submenu;
+        NSMenu* saved = [file itemWithTitle:@"Connect To"].submenu;
+        [saved.delegate menuNeedsUpdate:saved];
+        NSArray* titles = [saved.itemArray valueForKey:@"title"];
+        say(@"Connect To: %@", [titles componentsJoinedByString:@", "]);
+        expect(titles.count == 3 && [titles containsObject:@"UI PG"] && [titles containsObject:@"UI MySQL"] &&
+                   [titles containsObject:@"UI SQLite"],
+               @"Connect To lists the saved connections");
+        [saved update];
+        [saved performActionForItemAtIndex:[saved indexOfItemWithTitle:@"UI PG"]];
+        expect([mainWindow().title isEqual:@"Rova · UI PG"], @"Connect To opens the connection");
+        return YES;
+    });
+    add(@"let pg rows arrive", ^BOOL {
+        if (!loaded()) {
+            return NO;
+        }
+        say(@"grid: %llu rows, %u columns", (unsigned long long)dbStore().row_count(), dbStore().column_count());
+        expect(rova::app().session.db_kind() == rova::DbKind::Postgres && dbStore().column_count() == 3 && listsTables(),
+               @"PostgreSQL table list query ran");
+        return YES;
+    });
+    add(@"shot pg grid", ^BOOL {
+        shoot(mainWindow(), @"08_pg_grid");
+        return YES;
+    });
+    add(@"manage", ^BOOL {
+        return menuAction(@"File", @"Manage Connections…");
+    });
+    add(@"manage sheet", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            return NO;
+        }
+        expect(listCount() == 3, @"manage shows the three saved connections");
+        if (![gVars[@"pg_checks_password"] boolValue]) {
+            skip(@"a failed connect keeps the sheet open with the error", @"no wrong password check ran");
+            return YES;
+        }
+        selectRowNamed(@"UI PG");
+        typeInto(@"connections.password", kWrongPassword);
+        click(@"connections.connect");
+        return YES;
+    });
+    add(@"failed connect", ^BOOL {
+        if (![gVars[@"pg_checks_password"] boolValue]) {
+            return YES;
+        }
+        if (!settled()) {
+            return NO;
+        }
+        say(@"status: %@", statusText());
+        expect(sheetNamed(@"connections.sheet") != nil && [statusText() containsString:@"password authentication failed"],
+               @"a failed connect keeps the sheet open with the error");
+        shoot(mainWindow().attachedSheet, @"09_connect_failed");
+        typeInto(@"connections.password", pgPassword);
+        endEditing();
+        return YES;
+    });
+    addCloseSheet();
+}
+
+static void addStale(Server* pg) {
+    NSString* emptyPath = @(getenv("ROVA_UI_EMPTY_SQLITE") ?: "");
+    add(@"open", ^BOOL {
+        return menuAction(@"File", @"New Connection…");
+    });
+    add(@"test pg", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            return NO;
+        }
+        typeInto(@"connections.name", @"Stale");
+        fillServer(pg);
+        endEditing();
+        click(@"connections.test");
+        return YES;
+    });
+    add(@"tested", ^BOOL {
+        if (!settled()) {
+            return NO;
+        }
+        say(@"status: %@", statusText());
+        expect([statusText() hasPrefix:@"Connected · PostgreSQL"], @"test passes");
+        typeInto(@"connections.name", @"Stale Renamed");
+        expect([statusText() hasPrefix:@"Connected · PostgreSQL"], @"renaming keeps the result");
+        typeInto(@"connections.host", @"bogus.invalid");
+        say(@"after host edit: '%@'", statusText());
+        expect(statusText().length == 0, @"editing the host clears the old result");
+        endEditing();
+        return YES;
+    });
+    add(@"edit during test", ^BOOL {
+        typeInto(@"connections.host", @"127.0.0.1");
+        typeInto(@"connections.port", [NSString stringWithFormat:@"%d", silentPort()]);
+        endEditing();
+        click(@"connections.test");
+        expect([statusText() hasPrefix:@"Testing"], @"test against the silent port is running");
+        return YES;
+    });
+    add(@"user during test", ^BOOL {
+        if (!ticks(4)) {
+            return NO;
+        }
+        typeInto(@"connections.user", @"someone");
+        BOOL enabled = [control(@"connections.test") isEnabled];
+        say(@"after user edit: status '%@', test enabled %d", statusText(), enabled);
+        expect(statusText().length == 0 && enabled, @"editing a field stops the running test");
+        endEditing();
+        click(@"connections.test");
+        expect([statusText() hasPrefix:@"Testing"], @"a new test runs");
+        return YES;
+    });
+    add(@"kind during test", ^BOOL {
+        if (!ticks(4)) {
+            return NO;
+        }
+        choosePopup(@"connections.kind", @"MySQL");
+        BOOL enabled = [control(@"connections.test") isEnabled];
+        say(@"after kind change: status '%@', test enabled %d", statusText(), enabled);
+        expect(statusText().length == 0 && enabled, @"switching kind stops the test");
+        return YES;
+    });
+    add(@"long host", ^BOOL {
+        typeInto(@"connections.host", [@"" stringByPaddingToLength:1100 withString:@"a" startingAtIndex:0]);
+        endEditing();
+        click(@"connections.test");
+        say(@"status: %@", statusText());
+        expect([statusText() isEqual:@"The connection details are too long"], @"Test refuses details Connect would refuse");
+        return YES;
+    });
+    add(@"empty sqlite", ^BOOL {
+        choosePopup(@"connections.kind", @"SQLite");
+        typeInto(@"connections.path", emptyPath);
+        endEditing();
+        click(@"connections.test");
+        say(@"status: %@", statusText());
+        expect([statusText() isEqual:@"The database contains no tables"], @"Test of an empty SQLite file says what Connect says");
+        return YES;
+    });
+    add(@"delete all", ^BOOL {
+        return deleteAll();
+    });
+    addCloseSheet();
+}
+
+static void addUnreadable(void) {
+    add(@"open", ^BOOL {
+        return menuAction(@"File", @"New Connection…");
+    });
+    add(@"save one", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            return NO;
+        }
+        expect(listCount() == 1, @"an unreadable store opens with only the new connection");
+        typeInto(@"connections.name", @"Fresh One");
+        endEditing();
+        NSString* aside = [storePath().stringByDeletingLastPathComponent
+            stringByAppendingPathComponent:@"Connections-unreadable.plist"];
+        expect([[NSFileManager defaultManager] fileExistsAtPath:aside], @"the unreadable file is kept as Connections-unreadable.plist");
+        expect(storedNamed(@"Fresh One") != nil && savedCount() == 1, @"the new file holds the new connection");
+        return YES;
+    });
+    add(@"delete all", ^BOOL {
+        return deleteAll();
+    });
+    addCloseSheet();
+}
+
+static void addBadPort(void) {
+    add(@"open", ^BOOL {
+        return menuAction(@"File", @"New Connection…");
+    });
+    add(@"edit with a bad port", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            return NO;
+        }
+        typeInto(@"connections.name", @"Port Keeper");
+        typeInto(@"connections.host", @"h1.example");
+        typeInto(@"connections.port", @"5433");
+        endEditing();
+        NSDictionary* saved = storedNamed(@"Port Keeper");
+        expect(saved && [saved[@"port"] intValue] == 5433 && [saved[@"host"] isEqual:@"h1.example"], @"valid port saved");
+        gVars[@"id"] = saved[@"id"] ?: @"";
+        typeInto(@"connections.port", @"99999");
+        endEditing();
+        expect([statusText() isEqual:@"Port must be a number from 1 to 65535"], @"bad port is reported");
+        typeInto(@"connections.host", @"h2.example");
+        typeInto(@"connections.password", @"pw-port");
+        endEditing();
+        say(@"status before close: %@", statusText());
+        click(@"connections.close");
+        expect(mainWindow().attachedSheet == nil, @"Close ends the sheet with a bad port");
+        NSDictionary* after = storedNamed(@"Port Keeper");
+        say(@"saved: host %@ port %@ savedPassword %@", after[@"host"], after[@"port"], after[@"savedPassword"]);
+        expect([after[@"host"] isEqual:@"h2.example"], @"edits made while the port is bad are saved");
+        expect([after[@"port"] intValue] == 5433, @"the bad port is not saved");
+        expect([after[@"savedPassword"] boolValue] && keychainItem(gVars[@"id"]) != nil,
+               @"a password typed while the port is bad is saved");
+        return YES;
+    });
+    add(@"manage", ^BOOL {
+        return menuAction(@"File", @"Manage Connections…");
+    });
+    add(@"delete all", ^BOOL {
+        return deleteAll();
+    });
+    add(@"verify", ^BOOL {
+        expect(keychainItem(gVars[@"id"]) == nil, @"Keychain item removed");
+        return YES;
+    });
+    addCloseSheet();
+}
+
+static void addRemoveFail(void) {
+    NSString* storeFolder = storePath().stringByDeletingLastPathComponent;
+    add(@"open", ^BOOL {
+        return menuAction(@"File", @"New Connection…");
+    });
+    add(@"save doomed", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            return NO;
+        }
+        typeInto(@"connections.name", @"Doomed");
+        typeInto(@"connections.password", @"pw-doomed");
+        endEditing();
+        NSDictionary* saved = storedNamed(@"Doomed");
+        gVars[@"id"] = saved[@"id"] ?: @"";
+        expect(saved && [saved[@"savedPassword"] boolValue] && keychainItem(saved[@"id"]) != nil, @"Doomed saved with its password");
+        chmod(storeFolder.fileSystemRepresentation, 0500);
+        say(@"store folder is read-only now");
+        click(@"connections.remove");
+        return YES;
+    });
+    add(@"confirm delete", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"connections.sheet");
+        if (!sheet.attachedSheet) {
+            return NO;
+        }
+        [buttonTitled(sheet.attachedSheet.contentView, @"Delete") performClick:nil];
+        return YES;
+    });
+    add(@"delete failed", ^BOOL {
+        if (sheetNamed(@"connections.sheet").attachedSheet) {
+            return NO;
+        }
+        say(@"status: %@", statusText());
+        expect([statusText() hasPrefix:@"Could not save the connections"], @"a failed delete is reported");
+        expect(listCount() == 1, @"a connection that could not be deleted stays in the list");
+        expect(keychainItem(gVars[@"id"]) != nil, @"its password stays in the Keychain");
+        expect(storedNamed(@"Doomed") != nil, @"it is still in the file");
+        return YES;
+    });
+    add(@"fresh then forget", ^BOOL {
+        click(@"connections.add");
+        typeInto(@"connections.password", @"pw-fresh");
+        endEditing();
+        say(@"after password with a read-only store: %@", statusText());
+        NSArray* items = [control(@"connections.list") valueForKey:@"items"];
+        gVars[@"fresh"] = [items.lastObject valueForKey:@"identifier"] ?: @"";
+        click(@"connections.forget");
+        say(@"after forget: %@", statusText());
+        click(@"connections.close");
+        expect(mainWindow().attachedSheet == nil, @"closing with a read-only store does not crash");
+        chmod(storeFolder.fileSystemRepresentation, 0700);
+        expect(keychainItem(gVars[@"fresh"]) == nil, @"the forgotten password is gone");
+        return YES;
+    });
+    add(@"manage", ^BOOL {
+        return menuAction(@"File", @"Manage Connections…");
+    });
+    add(@"delete all", ^BOOL {
+        return deleteAll();
+    });
+    add(@"verify", ^BOOL {
+        expect(keychainItem(gVars[@"id"]) == nil, @"Doomed's Keychain item removed by the cleanup");
+        return YES;
+    });
+    addCloseSheet();
+}
+
+static void addSummary(void) {
+    add(@"open", ^BOOL {
+        return menuAction(@"File", @"New Connection…");
+    });
+    add(@"summaries", ^BOOL {
+        if (!sheetNamed(@"connections.sheet")) {
+            return NO;
+        }
+        choosePopup(@"connections.kind", @"MySQL");
+        // host, port, socket, and the list summary the client library's choice of socket or TCP implies.
+        NSArray* cases = @[@[@"", @"", @"/tmp/x.sock", @"x.sock"],
+                           @[@"localhost", @"3307", @"/tmp/x.sock", @"x.sock"],
+                           @[@"10.1.2.3", @"3307", @"/tmp/x.sock", @"10.1.2.3:3307"],
+                           @[@"127.0.0.1", @"", @"/tmp/x.sock", @"127.0.0.1"],
+                           @[@"db.example", @"", @"", @"db.example"]];
+        for (NSArray* c in cases) {
+            typeInto(@"connections.host", c[0]);
+            typeInto(@"connections.port", c[1]);
+            typeInto(@"connections.socket", c[2]);
+            endEditing();
+            NSArray* items = [control(@"connections.list") valueForKey:@"items"];
+            NSString* summary = [items.lastObject valueForKey:@"summary"];
+            say(@"host '%@' port '%@' socket '%@' -> %@", c[0], c[1], c[2], summary);
+            expect([summary isEqual:c[3]], [@"summary shows " stringByAppendingString:c[3]]);
+        }
+        return YES;
+    });
+    add(@"delete all", ^BOOL {
+        return deleteAll();
+    });
+    add(@"escape", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"connections.sheet");
+        [sheet makeFirstResponder:control(@"connections.name")];
+        pressEscape(sheet);
+        return YES;
+    });
+    add(@"escape closes", ^BOOL {
+        if (!mainWindow().attachedSheet) {
+            gWait = 0;
+            expect(YES, @"Esc in a field closes the sheet");
+            return YES;
+        }
+        if (!ticks(20)) {
+            return NO;
+        }
+        expect(NO, @"Esc in a field closes the sheet");
+        click(@"connections.close");
+        return YES;
+    });
+}
+
+// Removes what failed runs left under the scratch service; it fails instead of showing a Keychain prompt.
+static void purgeKeychain(void) {
+    NSString* service = @(getenv("ROVA_KEYCHAIN_SERVICE"));
+    NSDictionary* query = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                            (__bridge id)kSecAttrService: service,
+                            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+                            (__bridge id)kSecReturnAttributes: @YES};
+    CFTypeRef found = NULL;
+    NSArray* items = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found) == errSecSuccess
+                         ? (__bridge_transfer NSArray*)found
+                         : @[];
+    for (NSDictionary* item in items) {
+        if (!item[(__bridge id)kSecAttrAccount]) {
+            continue;
+        }
+        say(@"leftover Keychain item %@ (%@)", item[(__bridge id)kSecAttrAccount], item[(__bridge id)kSecAttrLabel]);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSDictionary* remove = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                 (__bridge id)kSecAttrService: service,
+                                 (__bridge id)kSecAttrAccount: item[(__bridge id)kSecAttrAccount],
+                                 (__bridge id)kSecUseAuthenticationUI: (__bridge id)kSecUseAuthenticationUIFail};
+#pragma clang diagnostic pop
+        OSStatus status = SecItemDelete((__bridge CFDictionaryRef)remove);
+        expect(status == errSecSuccess, [NSString stringWithFormat:@"leftover removed (status %d)", (int)status]);
+    }
+    say(@"DONE failures=%d skipped=%d", gFailures, gSkipped);
+    exit(gFailures ? 1 : 0);
+}
+
+static BOOL buildScenario(NSString* which) {
+    say(@"scenario %@", which);
+    if ([which isEqualToString:@"purge"]) {
+        purgeKeychain();
+    }
+    add(@"launch", ^BOOL {
+        return mainWindow().isVisible;
+    });
+    add(@"activate", ^BOOL {
+        if (NSApp.isActive) {
+            say(@"app is active");
+            gWait = 0;
+            return YES;
+        }
+        if (gWait == 0) {
+            [NSApp activate];
+        } else if (gWait == 20) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+        }
+        if (++gWait < 40) {
+            return NO;
+        }
+        gWait = 0;
+        say(@"app could not activate, so key equivalent checks are skipped");
+        return YES;
+    });
+    if ([which isEqualToString:@"create"]) {
+        Server* pg = serverFromEnv("ROVA_TEST_PG_CONNINFO", NO);
+        Server* my = serverFromEnv("ROVA_TEST_MYSQL_URL", YES);
+        if (!pg || !my) {
+            say(@"create needs ROVA_TEST_PG_CONNINFO and ROVA_TEST_MYSQL_URL");
+            return NO;
+        }
+        addCreate(pg, my);
+        addCleanup();
+    } else if ([which isEqualToString:@"stale"]) {
+        Server* pg = serverFromEnv("ROVA_TEST_PG_CONNINFO", NO);
+        if (!pg) {
+            say(@"stale needs ROVA_TEST_PG_CONNINFO");
+            return NO;
+        }
+        addStale(pg);
+    } else if ([which isEqualToString:@"unreadable"]) {
+        addUnreadable();
+    } else if ([which isEqualToString:@"badport"]) {
+        addBadPort();
+    } else if ([which isEqualToString:@"removefail"]) {
+        addRemoveFail();
+    } else if ([which isEqualToString:@"summary"]) {
+        addSummary();
+    } else if ([which isEqualToString:@"cleanup"]) {
+        addCleanup();
+    } else {
+        say(@"unknown scenario %@", which);
+        return NO;
+    }
+    return YES;
+}
+
+__attribute__((constructor)) static void harnessInit(void) {
+    const char* dir = getenv("ROVA_UI_DIR");
+    if (!dir) {
+        return;
+    }
+    gDir = @(dir);
+    // Scenarios delete every saved connection, so they never run against the real list or Keychain items.
+    NSString* store = @(getenv("ROVA_CONNECTIONS_FILE") ?: "").stringByResolvingSymlinksInPath;
+    NSString* realStore = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Rova/Connections.plist"]
+                              .stringByResolvingSymlinksInPath;
+    const char* service = getenv("ROVA_KEYCHAIN_SERVICE");
+    if (!store.length || [store isEqualToString:realStore] || !service || !*service || !strcmp(service, "dev.rova.Rova")) {
+        say(@"refusing to run without a scratch ROVA_CONNECTIONS_FILE and ROVA_KEYCHAIN_SERVICE");
+        exit(2);
+    }
+    gSteps = [NSMutableArray array];
+    gNames = [NSMutableArray array];
+    gVars = [NSMutableDictionary dictionary];
+    NSString* scenario = @(getenv("ROVA_UI_SCENARIO") ?: "");
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidFinishLaunchingNotification object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification*) {
+                                                      if (!buildScenario(scenario)) {
+                                                          exit(2);
+                                                      }
+                                                      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                                                                     dispatch_get_main_queue(), ^{
+                                                                         pump();
+                                                                     });
+                                                  }];
+}

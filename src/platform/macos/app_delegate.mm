@@ -1,0 +1,391 @@
+#import "app_delegate.hpp"
+
+#import "connections.hpp"
+
+#include "app_state.hpp"
+#include "grid_host_view.hpp"
+#include "render/hud.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+using namespace rova;
+
+namespace {
+
+constexpr NSInteger kTagBenchmark = 1;
+constexpr NSInteger kTagDatabase = 2;
+constexpr NSInteger kTagNext = 3;
+constexpr NSInteger kTagPrevious = 4;
+constexpr NSInteger kTagReload = 5;
+constexpr NSInteger kTagGoToRow = 6;
+constexpr NSInteger kTagCloseDatabase = 7;
+constexpr NSInteger kTagNewConnection = 8;
+constexpr NSInteger kTagManageConnections = 9;
+constexpr NSInteger kTagConnectTo = 10;
+constexpr NSInteger kTagSavedConnection = 11;
+constexpr NSInteger kTagRunSql = 12;
+constexpr NSInteger kTagOpenSqlite = 13;
+
+NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
+                     id target = nil, NSInteger tag = 0) {
+    NSMenuItem* item = [menu addItemWithTitle:title action:action keyEquivalent:key];
+    item.keyEquivalentModifierMask = mask;
+    item.target = target;
+    item.tag = tag;
+    return item;
+}
+
+NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
+    NSMenuItem* item = [bar addItemWithTitle:title action:nil keyEquivalent:@""];
+    item.submenu = submenu;
+    return item;
+}
+
+}  // namespace
+
+@implementation RovaAppDelegate {
+    NSWindow* _window;
+    RovaGridView* _view;
+    NSString* _pendingPath;
+    RovaConnectionsSheet* _connections;
+    RovaSqlSheet* _sqlSheet;
+    bool _launched;
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender { return YES; }
+
+- (void)applicationWillFinishLaunching:(NSNotification*)note {
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    [self buildMenus];
+}
+
+- (void)application:(NSApplication*)application openURLs:(NSArray<NSURL*>*)urls {
+    NSURL* url = urls.firstObject;
+    if (!url.isFileURL) {
+        return;
+    }
+    if (!_launched) {
+        _pendingPath = url.path;
+        return;
+    }
+    [self openDatabaseAtPath:url.path.fileSystemRepresentation table:nullptr];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification*)note {
+    App& a = app();
+    Options& options = a.options;
+
+    if (!metal_context_init(a.metal)) {
+        exit(1);
+    }
+    a.session.init_benchmark();
+
+    NSRect content = NSMakeRect(0, 0, 1280, 800);
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                              NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    _window = [[NSWindow alloc] initWithContentRect:content styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    _window.releasedWhenClosed = NO;
+    _window.titlebarAppearsTransparent = YES;
+    _window.titleVisibility = NSWindowTitleHidden;
+    _window.title = @"Rova";
+    _window.minSize = NSMakeSize(720, 420);
+    _window.backgroundColor = [NSColor colorWithSRGBRed:30.0 / 255 green:31.0 / 255 blue:35.0 / 255 alpha:1];
+    [_window center];
+
+    float scale = static_cast<float>(_window.backingScaleFactor);
+    if (!renderer_init(a.metal, a.renderer, scale)) {
+        exit(1);
+    }
+    a.session.set_char_width_all(a.renderer.atlas().advance_pt());
+
+    _view = [[RovaGridView alloc] initWithFrame:content];
+    _window.contentView = _view;
+    [_window makeFirstResponder:_view];
+
+    _launched = true;
+    if (options.connection) {
+        [self openSavedConnectionNamed:options.connection sql:options.sql table:options.table];
+    } else if (options.pg_conninfo || options.mysql_url) {
+        bool opened = options.mysql_url ? a.session.open_mysql(options.mysql_url, options.sql)
+                                        : a.session.open_postgres(options.pg_conninfo, options.sql);
+        if (!opened) {
+            [self reportError:a.session.error()];
+        }
+    } else if (options.path) {
+        [self openDatabaseAtPath:options.path table:options.table];
+    } else if (_pendingPath) {
+        [self openDatabaseAtPath:_pendingPath.fileSystemRepresentation table:nullptr];
+        _pendingPath = nil;
+    }
+    [self refreshTitle];
+
+    [_window makeKeyAndOrderFront:nil];
+    // Started from a terminal the app may not be allowed to activate; still put the window on screen.
+    [_window orderFrontRegardless];
+    [NSApp activate];
+
+    if (options.exit_after_seconds > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(options.exit_after_seconds * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           printf("footprint %.1f MB\n", process_footprint_mb());
+                           fflush(stdout);
+                           [NSApp terminate:nil];
+                       });
+    }
+}
+
+#pragma mark Menus
+
+- (void)buildMenus {
+    NSMenu* bar = [[NSMenu alloc] initWithTitle:@""];
+
+    NSMenu* app_menu = [[NSMenu alloc] initWithTitle:@"Rova"];
+    add_item(app_menu, @"About Rova", @selector(orderFrontStandardAboutPanel:), @"", 0, NSApp);
+    [app_menu addItem:[NSMenuItem separatorItem]];
+    add_item(app_menu, @"Hide Rova", @selector(hide:), @"h", NSEventModifierFlagCommand, NSApp);
+    add_item(app_menu, @"Hide Others", @selector(hideOtherApplications:), @"h",
+             NSEventModifierFlagCommand | NSEventModifierFlagOption, NSApp);
+    add_item(app_menu, @"Show All", @selector(unhideAllApplications:), @"", 0, NSApp);
+    [app_menu addItem:[NSMenuItem separatorItem]];
+    add_item(app_menu, @"Quit Rova", @selector(terminate:), @"q", NSEventModifierFlagCommand, NSApp);
+    add_submenu(bar, @"Rova", app_menu);
+
+    NSMenu* file = [[NSMenu alloc] initWithTitle:@"File"];
+    add_item(file, @"New Connection…", @selector(newConnection:), @"n", NSEventModifierFlagCommand, self, kTagNewConnection);
+    add_item(file, @"Manage Connections…", @selector(manageConnections:), @"k", NSEventModifierFlagCommand, self,
+             kTagManageConnections);
+    NSMenu* connect_to = [[NSMenu alloc] initWithTitle:@"Connect To"];
+    connect_to.delegate = self;
+    add_submenu(file, @"Connect To", connect_to).tag = kTagConnectTo;
+    [file addItem:[NSMenuItem separatorItem]];
+    add_item(file, @"Open SQLite DB…", @selector(openDocument:), @"o", NSEventModifierFlagCommand, self, kTagOpenSqlite);
+    [file addItem:[NSMenuItem separatorItem]];
+    add_item(file, @"Close Database", @selector(closeDatabase:), @"w", NSEventModifierFlagCommand | NSEventModifierFlagShift,
+             self, kTagCloseDatabase);
+    add_item(file, @"Close Window", @selector(performClose:), @"w");
+    add_submenu(bar, @"File", file);
+
+    NSMenu* edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+    add_item(edit, @"Undo", @selector(undo:), @"z");
+    add_item(edit, @"Redo", @selector(redo:), @"z", NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    [edit addItem:[NSMenuItem separatorItem]];
+    add_item(edit, @"Cut", @selector(cut:), @"x");
+    add_item(edit, @"Copy", @selector(copy:), @"c");
+    add_item(edit, @"Paste", @selector(paste:), @"v");
+    add_item(edit, @"Select All", @selector(selectAll:), @"a");
+    add_submenu(bar, @"Edit", edit);
+
+    NSMenu* query = [[NSMenu alloc] initWithTitle:@"Query"];
+    add_item(query, @"Benchmark: 10,000,000 Rows", @selector(showBenchmark:), @"1", NSEventModifierFlagCommand, self, kTagBenchmark);
+    add_item(query, @"Database Table", @selector(showDatabase:), @"2", NSEventModifierFlagCommand, self, kTagDatabase);
+    add_item(query, @"Next Table", @selector(nextTable:), @"]", NSEventModifierFlagCommand, self, kTagNext);
+    add_item(query, @"Previous Table", @selector(previousTable:), @"[", NSEventModifierFlagCommand, self, kTagPrevious);
+    add_item(query, @"Reload Table", @selector(reloadTable:), @"r", NSEventModifierFlagCommand, self, kTagReload);
+    add_item(query, @"Go to Row…", @selector(goToRow:), @"g", NSEventModifierFlagCommand, self, kTagGoToRow);
+    [query addItem:[NSMenuItem separatorItem]];
+    add_item(query, @"Run SQL…", @selector(runSql:), @"e", NSEventModifierFlagCommand, self, kTagRunSql);
+    add_submenu(bar, @"Query", query);
+
+    NSMenu* window = [[NSMenu alloc] initWithTitle:@"Window"];
+    add_item(window, @"Minimize", @selector(performMiniaturize:), @"m");
+    add_item(window, @"Zoom", @selector(performZoom:), @"", 0);
+    add_item(window, @"Enter Full Screen", @selector(toggleFullScreen:), @"f",
+             NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    [window addItem:[NSMenuItem separatorItem]];
+    add_item(window, @"Bring All to Front", @selector(arrangeInFront:), @"", 0, NSApp);
+    add_submenu(bar, @"Window", window);
+
+    NSApp.mainMenu = bar;
+    NSApp.windowsMenu = window;
+}
+
+- (void)menuNeedsUpdate:(NSMenu*)menu {
+    [menu removeAllItems];
+    NSArray<RovaConnection*>* saved = [[RovaConnectionStore shared] connections];
+    for (RovaConnection* c in saved) {
+        NSString* title = c.name.length ? c.name : c.summary;
+        NSMenuItem* item = add_item(menu, title, @selector(connectSaved:), @"", 0, self, kTagSavedConnection);
+        item.representedObject = c.identifier;
+        item.toolTip = [NSString stringWithFormat:@"%@ · %@", [RovaConnection titleForKind:c.kind], c.summary];
+    }
+    if (saved.count == 0) {
+        [menu addItemWithTitle:@"No Saved Connections" action:nil keyEquivalent:@""].enabled = NO;
+    }
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)item {
+    Session& session = app().session;
+    bool has_db = session.db_kind() != DbKind::None;
+    // One sheet at a time, and no database swap under an open sheet.
+    if (_window.attachedSheet && item.tag > 0) {
+        return NO;
+    }
+    switch (item.tag) {
+        case kTagBenchmark:
+            item.state = session.active() == kBenchmarkTab ? NSControlStateValueOn : NSControlStateValueOff;
+            return YES;
+        case kTagDatabase:
+            item.state = session.active() == kDatabaseTab ? NSControlStateValueOn : NSControlStateValueOff;
+            return has_db;
+        case kTagNext:
+        case kTagPrevious:
+            return session.db_kind() == DbKind::Sqlite && session.table_count() > 1 && session.active() == kDatabaseTab;
+        case kTagReload:
+            return has_db && session.active() == kDatabaseTab;
+        case kTagGoToRow:
+            return session.active_tab().store.row_count() > 0;
+        case kTagCloseDatabase:
+            return has_db;
+        case kTagRunSql:
+            return session.db_kind() == DbKind::Postgres || session.db_kind() == DbKind::Mysql;
+        default:
+            return YES;
+    }
+}
+
+#pragma mark Actions
+
+- (void)refreshTitle {
+    Session& session = app().session;
+    StrView file = session.db_file_name();
+    StrView label = session.server_label();
+    StrView shown = file.len ? file : label;
+    NSString* title = @"Rova";
+    if (shown.len) {
+        NSString* name = [[NSString alloc] initWithBytes:shown.ptr length:shown.len encoding:NSUTF8StringEncoding];
+        title = [@"Rova · " stringByAppendingString:name ?: @""];
+    }
+    _window.title = title;
+}
+
+- (void)sheetDidOpenDatabase {
+    [self refreshTitle];
+    [_view wake];
+}
+
+- (void)newConnection:(id)sender {
+    [self showConnections:YES];
+}
+
+- (void)manageConnections:(id)sender {
+    [self showConnections:NO];
+}
+
+- (void)showConnections:(BOOL)create {
+    if (!_connections) {
+        _connections = [[RovaConnectionsSheet alloc] initWithDelegate:self];
+    }
+    [_connections beginForWindow:_window newConnection:create];
+}
+
+- (void)runSql:(id)sender {
+    if (!_sqlSheet) {
+        _sqlSheet = [[RovaSqlSheet alloc] initWithDelegate:self];
+    }
+    [_sqlSheet beginForWindow:_window];
+}
+
+- (void)connectSaved:(NSMenuItem*)sender {
+    RovaConnection* c = [[RovaConnectionStore shared] connectionWithIdentifier:sender.representedObject];
+    NSString* error = nil;
+    if (!c) {
+        error = @"The connection was deleted";
+    } else if (!RovaOpenConnection(c, nil, nil, nullptr, &error)) {
+        error = error ?: @"Could not open the connection";
+    }
+    if (error) {
+        [self reportError:error.UTF8String];
+    }
+    [self sheetDidOpenDatabase];
+}
+
+- (void)openSavedConnectionNamed:(const char*)name sql:(const char*)sql table:(const char*)table {
+    NSString* wanted = [NSString stringWithUTF8String:name] ?: @"";
+    NSString* error = nil;
+    RovaConnection* c = [[RovaConnectionStore shared] connectionNamed:wanted error:&error];
+    if (c && !RovaOpenConnection(c, nil, sql ? [NSString stringWithUTF8String:sql] : nil, table, &error)) {
+        error = error ?: @"Could not open the connection";
+    }
+    if (error) {
+        [self reportError:error.UTF8String];
+    }
+}
+
+- (void)reportError:(const char*)message {
+    fprintf(stderr, "rova: %s\n", message);
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Could not open the database";
+    alert.informativeText = [NSString stringWithUTF8String:message] ?: @"";
+    if (_window.isVisible) {
+        [alert beginSheetModalForWindow:_window completionHandler:nil];
+    } else {
+        [alert runModal];
+    }
+}
+
+- (void)openDatabaseAtPath:(const char*)path table:(const char*)table {
+    Session& session = app().session;
+    if (!session.open_sqlite(path, table)) {
+        [self reportError:session.error()];
+    }
+    [self refreshTitle];
+    [_view wake];
+}
+
+- (void)openDocument:(id)sender {
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    NSArray<UTType*>* types = RovaSQLiteContentTypes();
+    if (types.count) {
+        panel.allowedContentTypes = types;
+    }
+    panel.allowsOtherFileTypes = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+        if (response == NSModalResponseOK && panel.URL.isFileURL) {
+            [self openDatabaseAtPath:panel.URL.path.fileSystemRepresentation table:nullptr];
+        }
+    }];
+}
+
+- (void)closeDatabase:(id)sender {
+    app().session.close_database();
+    [self refreshTitle];
+    [_view wake];
+}
+
+- (void)showBenchmark:(id)sender {
+    app().session.select_tab(kBenchmarkTab);
+    [_view wake];
+}
+
+- (void)showDatabase:(id)sender {
+    app().session.select_tab(kDatabaseTab);
+    [_view wake];
+}
+
+- (void)nextTable:(id)sender {
+    app().session.step_table(1);
+    [_view wake];
+}
+
+- (void)previousTable:(id)sender {
+    app().session.step_table(-1);
+    [_view wake];
+}
+
+- (void)reloadTable:(id)sender {
+    app().session.reload();
+    [_view wake];
+}
+
+- (void)goToRow:(id)sender {
+    [_window makeFirstResponder:_view];
+    [_view beginGoToRow];
+}
+
+@end
