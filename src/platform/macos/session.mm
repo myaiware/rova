@@ -1,6 +1,10 @@
+// memset_s wipes a password buffer without the compiler dropping the store.
+#define __STDC_WANT_LIB_EXT1__ 1
+
 #include "session.hpp"
 
 #include "core/text.h"
+#include "render/hud.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -32,7 +36,29 @@ struct Buf {
         uint32_t n = rova_format_u64_grouped(value, tmp, sizeof(tmp));
         bytes(tmp, n);
     }
+    void seconds(uint64_t ns, int decimals) {
+        char tmp[40];
+        int n = snprintf(tmp, sizeof(tmp), "%.*f s", decimals, static_cast<double>(ns) / 1e9);
+        bytes(tmp, n > 0 ? static_cast<uint32_t>(n) : 0);
+    }
 };
+
+constexpr const char kSep[] = " \xC2\xB7 ";
+constexpr const char kRunHint[] = "\xE2\x8C\x98R or \xE2\x8C\x98\xE2\x86\xA9 runs the statement at the cursor, or the selection";
+
+// Copies at most cap - 1 bytes and backs off to a character boundary so the copy stays valid UTF-8.
+void copy_utf8(char* out, uint32_t cap, const char* text, size_t len) {
+    if (len >= cap) {
+        len = cap - 1;
+        while (len > 0 && (static_cast<unsigned char>(text[len]) & 0xC0) == 0x80) {
+            len--;
+        }
+    }
+    if (len) {
+        memcpy(out, text, len);
+    }
+    out[len] = 0;
+}
 
 }  // namespace
 
@@ -68,10 +94,56 @@ void Session::stop_loaders() {
     mysql_.cancel_and_wait();
 }
 
-void Session::set_viewport_all(const GridViewport& viewport) {
-    for (Tab& t : tabs_) {
-        t.grid.set_viewport(viewport);
+void Session::set_window(const GridViewport& window) {
+    chrome_view_.set_viewport(window);
+    apply_viewports();
+}
+
+// A drag stores the clamped height; a smaller window only clamps the layout, so the editor grows back with it.
+void Session::set_editor_height(float height_pt) {
+    if (chrome_view_.viewport().height_pt > 0) {
+        height_pt = chrome_view_.layout(true, height_pt).editor.h;
     }
+    editor_height_pt_ = height_pt;
+    apply_viewports();
+}
+
+void Session::apply_viewports() {
+    GridViewport plain = chrome_view_.results_viewport(chrome_view_.layout(false, 0));
+    GridViewport split = chrome_view_.results_viewport(chrome_view_.layout(true, editor_height_pt_));
+    for (uint32_t i = 0; i < kTabCount; i++) {
+        tabs_[i].grid.set_viewport(i >= kFirstQueryTab ? split : plain);
+    }
+}
+
+WorkspaceLayout Session::layout() const {
+    return chrome_view_.layout(is_query_tab(active_), editor_height_pt_);
+}
+
+uint32_t Session::visible_tabs(uint32_t* out) const {
+    uint32_t n = 0;
+    out[n++] = kBenchmarkTab;
+    if (tabs_[kDatabaseTab].present) {
+        out[n++] = kDatabaseTab;
+    }
+    for (uint32_t i = 0; i < query_count_; i++) {
+        out[n++] = query_order_[i];
+    }
+    return n;
+}
+
+uint32_t Session::visible_tab_count() const {
+    return 1 + (tabs_[kDatabaseTab].present ? 1 : 0) + query_count_;
+}
+
+uint32_t Session::tab_at(uint32_t position) const {
+    uint32_t order[kTabCount];
+    uint32_t n = visible_tabs(order);
+    return position < n ? order[position] : active_;
+}
+
+bool Session::shows_grid() const {
+    return !is_query_tab(active_) || query(active_).ran;
 }
 
 void Session::set_char_width_all(float advance_pt) {
@@ -220,7 +292,171 @@ void Session::close_database() {
     server_url_[0] = 0;
     server_sql_[0] = 0;
     server_label_[0] = 0;
-    select_tab(kBenchmarkTab);
+    if (active_ == kDatabaseTab) {
+        select_tab(kBenchmarkTab);
+    }
+}
+
+bool Session::can_open_query_tab() const {
+    return kind_ != DbKind::None && query_count_ < kMaxQueryTabs;
+}
+
+int32_t Session::open_query_tab() {
+    if (kind_ == DbKind::None) {
+        snprintf(error_, sizeof(error_), "Open a connection first");
+        return -1;
+    }
+    uint32_t index = kFirstQueryTab;
+    while (index < kTabCount && tabs_[index].present) {
+        index++;
+    }
+    if (index == kTabCount) {
+        snprintf(error_, sizeof(error_), "%u query tabs are open, close one first", kMaxQueryTabs);
+        return -1;
+    }
+    QueryTab& q = query(index);
+    StrView label = server_label();
+    if (kind_ == DbKind::Sqlite) {
+        StrView path = source_.path();
+        if (path.len >= sizeof(q.url)) {
+            snprintf(error_, sizeof(error_), "The database path is too long");
+            return -1;
+        }
+        memcpy(q.url, path.ptr, path.len);
+        q.url[path.len] = 0;
+        if (!q.sqlite.open(q.url)) {
+            set_error(q.sqlite.error());
+            q.url[0] = 0;
+            return -1;
+        }
+        label = source_.file_name();
+    } else {
+        snprintf(q.url, sizeof(q.url), "%s", server_url_);
+        if (label.len == 0) {
+            label = kind_ == DbKind::Mysql ? StrView{"MySQL", 5} : StrView{"PostgreSQL", 10};
+        }
+    }
+    copy_utf8(q.label, sizeof(q.label), label.ptr, label.len);
+    q.kind = kind_;
+    q.number = ++next_query_number_;
+    q.ran = false;
+    q.started_ns = 0;
+    q.finished_ns = 0;
+    q.note[0] = 0;
+    Tab& t = tabs_[index];
+    t.grid.attach(nullptr);
+    t.present = true;
+    query_order_[query_count_++] = index;
+    error_[0] = 0;
+    select_tab(index);
+    return static_cast<int32_t>(index);
+}
+
+bool Session::run_query(uint32_t index, StrView sql) {
+    if (!is_query_tab(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    Tab& t = tabs_[index];
+    t.grid.mark_dirty();
+    if (sql.ptr == nullptr || sql.len == 0) {
+        set_query_note(index, "Enter a query");
+        return false;
+    }
+    bool ok = false;
+    StrView why = {nullptr, 0};
+    if (q.kind == DbKind::Sqlite) {
+        ok = q.sqlite.load_sql_async(sql, &t.store);
+        why = q.sqlite.error();
+    } else if (q.kind == DbKind::Postgres) {
+        ok = q.pg.query_async(q.url, sql, &t.store);
+        why = q.pg.error();
+    } else if (q.kind == DbKind::Mysql) {
+        ok = q.mysql.query_async(q.url, sql, &t.store);
+        why = q.mysql.error();
+    }
+    if (!ok) {
+        copy_utf8(q.note, sizeof(q.note), why.ptr ? why.ptr : "Could not run the query", why.ptr ? why.len : 22);
+        return false;
+    }
+    t.grid.attach(&t.store);
+    q.ran = true;
+    q.started_ns = monotonic_ns();
+    q.finished_ns = 0;
+    q.note[0] = 0;
+    return true;
+}
+
+void Session::stop_query(uint32_t index) {
+    if (!is_query_tab(index)) {
+        return;
+    }
+    QueryTab& q = query(index);
+    q.sqlite.cancel_and_wait();
+    q.pg.cancel_and_wait();
+    q.mysql.cancel_and_wait();
+    tabs_[index].grid.mark_dirty();
+}
+
+bool Session::close_tab(uint32_t index) {
+    if (!is_query_tab(index)) {
+        return false;
+    }
+    stop_query(index);
+    QueryTab& q = query(index);
+    q.sqlite.close();
+    memset_s(q.url, sizeof(q.url), 0, sizeof(q.url));
+    q.kind = DbKind::None;
+    q.ran = false;
+    q.label[0] = 0;
+    q.note[0] = 0;
+    Tab& t = tabs_[index];
+    t.grid.attach(nullptr);
+    t.store.release();
+    t.present = false;
+
+    uint32_t position = 0;
+    while (position < query_count_ && query_order_[position] != index) {
+        position++;
+    }
+    for (uint32_t i = position; i + 1 < query_count_; i++) {
+        query_order_[i] = query_order_[i + 1];
+    }
+    query_count_ -= position < query_count_ ? 1 : 0;
+    if (active_ == index) {
+        if (position < query_count_) {
+            select_tab(query_order_[position]);
+        } else if (query_count_ > 0) {
+            select_tab(query_order_[query_count_ - 1]);
+        } else if (!select_tab(kDatabaseTab)) {
+            select_tab(kBenchmarkTab);
+        }
+    }
+    return true;
+}
+
+bool Session::query_running(uint32_t index) const {
+    if (!is_query_tab(index)) {
+        return false;
+    }
+    const QueryTab& q = query(index);
+    return q.sqlite.loading() || q.pg.loading() || q.mysql.loading();
+}
+
+uint32_t Session::query_number(uint32_t index) const {
+    return is_query_tab(index) ? query(index).number : 0;
+}
+
+SqlDialect Session::query_dialect(uint32_t index) const {
+    DbKind kind = is_query_tab(index) ? query(index).kind : kind_;
+    return kind == DbKind::Mysql ? SqlDialect::Mysql : kind == DbKind::Sqlite ? SqlDialect::Sqlite : SqlDialect::Postgres;
+}
+
+void Session::set_query_note(uint32_t index, const char* note) {
+    if (is_query_tab(index)) {
+        copy_utf8(query(index).note, sizeof(query(index).note), note, strlen(note));
+        tabs_[index].grid.mark_dirty();
+    }
 }
 
 bool Session::select_tab(uint32_t index) {
@@ -230,6 +466,19 @@ bool Session::select_tab(uint32_t index) {
     active_ = index;
     tabs_[index].grid.mark_dirty();
     return true;
+}
+
+bool Session::step_tab(int direction) {
+    uint32_t order[kTabCount];
+    uint32_t n = visible_tabs(order);
+    uint32_t position = 0;
+    while (position < n && order[position] != active_) {
+        position++;
+    }
+    if (n < 2 || position == n) {
+        return false;
+    }
+    return select_tab(order[(position + (direction < 0 ? n - 1 : 1)) % n]);
 }
 
 bool Session::step_table(int direction) {
@@ -251,8 +500,15 @@ bool Session::reload() {
 }
 
 bool Session::busy() const {
-    return source_.loading() || pg_.loading() || mysql_.loading() ||
-           tabs_[active_].store.load_state() == LoadState::Loading;
+    if (source_.loading() || pg_.loading() || mysql_.loading()) {
+        return true;
+    }
+    for (uint32_t i = 0; i < query_count_; i++) {
+        if (query_running(query_order_[i])) {
+            return true;
+        }
+    }
+    return tabs_[active_].store.load_state() == LoadState::Loading;
 }
 
 StrView Session::db_file_name() const {
@@ -269,28 +525,22 @@ StrView Session::server_sql() const {
 }
 
 void Session::set_server_label(const char* label) {
-    size_t n = label ? strlen(label) : 0;
-    if (n >= sizeof(server_label_)) {
-        n = sizeof(server_label_) - 1;
-        // Back off to a character boundary so the label stays valid UTF-8.
-        while (n > 0 && (static_cast<unsigned char>(label[n]) & 0xC0) == 0x80) {
-            n--;
-        }
-    }
-    if (n) {
-        memcpy(server_label_, label, n);
-    }
-    server_label_[n] = 0;
+    copy_utf8(server_label_, sizeof(server_label_), label ? label : "", label ? strlen(label) : 0);
 }
 
 StrView Session::server_label() const { return StrView{server_label_, static_cast<uint32_t>(strlen(server_label_))}; }
 
-void Session::build_text(Text* out) const {
+void Session::build_text(Text* out, uint64_t now_ns) const {
     for (uint32_t i = 0; i < kTabCount; i++) {
         Buf b{out->labels[i], kLabelCap, 0};
         b.data[0] = 0;
         if (i == kBenchmarkTab) {
             b.str("Benchmark");
+        } else if (i >= kFirstQueryTab) {
+            if (tabs_[i].present) {
+                b.str("Query ");
+                b.u64(query(i).number);
+            }
         } else if (kind_ == DbKind::Sqlite) {
             b.view(source_.file_name());
             b.str(" \xE2\x80\xBA ");
@@ -317,6 +567,42 @@ void Session::build_text(Text* out) const {
         s.str(" columns \xC2\xB7 procedural");
         if (kind_ == DbKind::None) {
             s.str(" \xC2\xB7 \xE2\x8C\x98N new connection");
+        }
+    } else if (is_query_tab(active_)) {
+        const QueryTab& q = query(active_);
+        const TableStore& store = tabs_[active_].store;
+        s.str(q.label);
+        LoadState state = store.load_state();
+        if (q.note[0]) {
+            s.str(kSep);
+            s.str(q.note);
+        } else if (!q.ran) {
+            s.str(kSep);
+            s.str(q.kind == DbKind::Mysql ? "MySQL" : q.kind == DbKind::Sqlite ? "SQLite" : "PostgreSQL");
+        } else if (q.finished_ns == 0) {
+            s.str(kSep);
+            s.str("running\xE2\x80\xA6 ");
+            s.seconds(now_ns - q.started_ns, 1);
+            if (store.row_count() > 0) {
+                s.str(kSep);
+                s.u64(store.row_count());
+                s.str(" rows");
+            }
+        } else {
+            s.str(kSep);
+            if (state == LoadState::Failed) {
+                s.view(store.status_message());
+            } else {
+                s.u64(store.row_count());
+                s.str(store.row_count() == 1 ? " row" : " rows");
+                if (state == LoadState::Truncated) {
+                    s.str(" \xC2\xB7 truncated");
+                } else if (state == LoadState::Cancelled) {
+                    s.str(" \xC2\xB7 stopped");
+                }
+            }
+            s.str(kSep);
+            s.seconds(q.finished_ns - q.started_ns, 2);
         }
     } else {
         const TableStore& store = tabs_[kDatabaseTab].store;
@@ -350,8 +636,16 @@ void Session::build_text(Text* out) const {
 
 bool Session::refresh() {
     bool changed = tabs_[active_].grid.sync();
+    uint64_t now = monotonic_ns();
+    for (uint32_t i = 0; i < query_count_; i++) {
+        uint32_t index = query_order_[i];
+        QueryTab& q = query(index);
+        if (q.ran && q.finished_ns == 0 && !query_running(index)) {
+            q.finished_ns = now;
+        }
+    }
     Text next;
-    build_text(&next);
+    build_text(&next, now);
     bool text_changed = next.status_len != status_len_ || memcmp(next.status, status_, next.status_len) != 0;
     for (uint32_t i = 0; i < kTabCount && !text_changed; i++) {
         text_changed = next.label_len[i] != label_len_[i] || memcmp(next.labels[i], labels_[i], next.label_len[i]) != 0;
@@ -365,12 +659,20 @@ bool Session::refresh() {
     return changed || text_changed;
 }
 
-GridChrome Session::chrome() {
-    uint32_t n = visible_tab_count();
+WorkspaceChrome Session::workspace_chrome() {
+    uint32_t order[kTabCount];
+    uint32_t n = visible_tabs(order);
     for (uint32_t i = 0; i < n; i++) {
-        chrome_tabs_[i] = ChromeTab{StrView{labels_[i], label_len_[i]}, i == active_};
+        uint32_t index = order[i];
+        bool query_tab = is_query_tab(index);
+        chrome_tabs_[i] = WorkspaceTab{StrView{labels_[index], label_len_[index]}, index == active_, query_tab,
+                                       query_tab && query_running(index)};
     }
-    return GridChrome{chrome_tabs_, n, StrView{status_, status_len_}};
+    StrView placeholder = {nullptr, 0};
+    if (is_query_tab(active_) && !query(active_).ran) {
+        placeholder = StrView{kRunHint, sizeof(kRunHint) - 1};
+    }
+    return WorkspaceChrome{chrome_tabs_, n, can_open_query_tab(), StrView{status_, status_len_}, placeholder};
 }
 
 void Session::prompt_open() {

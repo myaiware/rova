@@ -18,7 +18,7 @@ constexpr NSInteger kTagBenchmark = 1;
 constexpr NSInteger kTagDatabase = 2;
 constexpr NSInteger kTagNext = 3;
 constexpr NSInteger kTagPrevious = 4;
-constexpr NSInteger kTagReload = 5;
+constexpr NSInteger kTagRun = 5;
 constexpr NSInteger kTagGoToRow = 6;
 constexpr NSInteger kTagCloseDatabase = 7;
 constexpr NSInteger kTagNewConnection = 8;
@@ -27,6 +27,11 @@ constexpr NSInteger kTagConnectTo = 10;
 constexpr NSInteger kTagSavedConnection = 11;
 constexpr NSInteger kTagRunSql = 12;
 constexpr NSInteger kTagOpenSqlite = 13;
+constexpr NSInteger kTagNewQuery = 14;
+constexpr NSInteger kTagStop = 15;
+constexpr NSInteger kTagClose = 16;
+constexpr NSInteger kTagNextTab = 17;
+constexpr NSInteger kTagPreviousTab = 18;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -165,7 +170,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [file addItem:[NSMenuItem separatorItem]];
     add_item(file, @"Close Database", @selector(closeDatabase:), @"w", NSEventModifierFlagCommand | NSEventModifierFlagShift,
              self, kTagCloseDatabase);
-    add_item(file, @"Close Window", @selector(performClose:), @"w");
+    add_item(file, @"Close Window", @selector(closeTabOrWindow:), @"w", NSEventModifierFlagCommand, self, kTagClose);
     add_submenu(bar, @"File", file);
 
     NSMenu* edit = [[NSMenu alloc] initWithTitle:@"Edit"];
@@ -176,14 +181,20 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_item(edit, @"Copy", @selector(copy:), @"c");
     add_item(edit, @"Paste", @selector(paste:), @"v");
     add_item(edit, @"Select All", @selector(selectAll:), @"a");
+    [edit addItem:[NSMenuItem separatorItem]];
+    add_item(edit, @"Find…", @selector(performTextFinderAction:), @"f").tag = NSTextFinderActionShowFindInterface;
+    add_item(edit, @"Comment Lines", @selector(toggleComment:), @"/");
     add_submenu(bar, @"Edit", edit);
 
     NSMenu* query = [[NSMenu alloc] initWithTitle:@"Query"];
+    add_item(query, @"New Query", @selector(newQuery:), @"t", NSEventModifierFlagCommand, self, kTagNewQuery);
+    add_item(query, @"Run Query", @selector(runQuery:), @"r", NSEventModifierFlagCommand, self, kTagRun);
+    add_item(query, @"Stop Query", @selector(stopQuery:), @".", NSEventModifierFlagCommand, self, kTagStop);
+    [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Benchmark: 10,000,000 Rows", @selector(showBenchmark:), @"1", NSEventModifierFlagCommand, self, kTagBenchmark);
     add_item(query, @"Database Table", @selector(showDatabase:), @"2", NSEventModifierFlagCommand, self, kTagDatabase);
     add_item(query, @"Next Table", @selector(nextTable:), @"]", NSEventModifierFlagCommand, self, kTagNext);
     add_item(query, @"Previous Table", @selector(previousTable:), @"[", NSEventModifierFlagCommand, self, kTagPrevious);
-    add_item(query, @"Reload Table", @selector(reloadTable:), @"r", NSEventModifierFlagCommand, self, kTagReload);
     add_item(query, @"Go to Row…", @selector(goToRow:), @"g", NSEventModifierFlagCommand, self, kTagGoToRow);
     [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Run SQL…", @selector(runSql:), @"e", NSEventModifierFlagCommand, self, kTagRunSql);
@@ -194,6 +205,11 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_item(window, @"Zoom", @selector(performZoom:), @"", 0);
     add_item(window, @"Enter Full Screen", @selector(toggleFullScreen:), @"f",
              NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    [window addItem:[NSMenuItem separatorItem]];
+    add_item(window, @"Show Next Tab", @selector(nextTab:), @"]", NSEventModifierFlagCommand | NSEventModifierFlagShift,
+             self, kTagNextTab);
+    add_item(window, @"Show Previous Tab", @selector(previousTab:), @"[",
+             NSEventModifierFlagCommand | NSEventModifierFlagShift, self, kTagPreviousTab);
     [window addItem:[NSMenuItem separatorItem]];
     add_item(window, @"Bring All to Front", @selector(arrangeInFront:), @"", 0, NSApp);
     add_submenu(bar, @"Window", window);
@@ -233,8 +249,25 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         case kTagNext:
         case kTagPrevious:
             return session.db_kind() == DbKind::Sqlite && session.table_count() > 1 && session.active() == kDatabaseTab;
-        case kTagReload:
+        case kTagRun:
+            if (session.is_query_tab(session.active())) {
+                item.title = @"Run Query";
+                return YES;
+            }
+            item.title = @"Reload Table";
             return has_db && session.active() == kDatabaseTab;
+        case kTagStop:
+            return session.query_running(session.active());
+        case kTagNewQuery:
+            return session.can_open_query_tab();
+        case kTagClose:
+            item.title = (!NSApp.keyWindow || NSApp.keyWindow == _window) && session.is_query_tab(session.active())
+                             ? @"Close Query"
+                             : @"Close Window";
+            return YES;
+        case kTagNextTab:
+        case kTagPreviousTab:
+            return session.visible_tab_count() > 1;
         case kTagGoToRow:
             return session.active_tab().store.row_count() > 0;
         case kTagCloseDatabase:
@@ -263,7 +296,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 - (void)sheetDidOpenDatabase {
     [self refreshTitle];
-    [_view wake];
+    [_view syncWorkspace];
 }
 
 - (void)newConnection:(id)sender {
@@ -315,10 +348,14 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 }
 
 - (void)reportError:(const char*)message {
+    [self reportError:message title:@"Could not open the database"];
+}
+
+- (void)reportError:(const char*)message title:(NSString*)title {
     fprintf(stderr, "rova: %s\n", message);
     NSAlert* alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleWarning;
-    alert.messageText = @"Could not open the database";
+    alert.messageText = title;
     alert.informativeText = [NSString stringWithUTF8String:message] ?: @"";
     if (_window.isVisible) {
         [alert beginSheetModalForWindow:_window completionHandler:nil];
@@ -333,7 +370,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         [self reportError:session.error()];
     }
     [self refreshTitle];
-    [_view wake];
+    [_view syncWorkspace];
 }
 
 - (void)openDocument:(id)sender {
@@ -355,17 +392,63 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 - (void)closeDatabase:(id)sender {
     app().session.close_database();
     [self refreshTitle];
-    [_view wake];
+    [_view syncWorkspace];
 }
 
 - (void)showBenchmark:(id)sender {
     app().session.select_tab(kBenchmarkTab);
-    [_view wake];
+    [_view syncWorkspace];
 }
 
 - (void)showDatabase:(id)sender {
     app().session.select_tab(kDatabaseTab);
+    [_view syncWorkspace];
+}
+
+- (void)newQuery:(id)sender {
+    Session& session = app().session;
+    if (session.open_query_tab() < 0) {
+        [self reportError:session.error() title:@"Could not open a query tab"];
+        return;
+    }
+    [_view syncWorkspace];
+}
+
+- (void)runQuery:(id)sender {
+    Session& session = app().session;
+    if (session.is_query_tab(session.active())) {
+        [_view runActiveQuery:sender];
+    } else {
+        [self reloadTable:sender];
+    }
+}
+
+- (void)stopQuery:(id)sender {
+    Session& session = app().session;
+    session.stop_query(session.active());
     [_view wake];
+}
+
+- (void)closeTabOrWindow:(id)sender {
+    Session& session = app().session;
+    NSWindow* key = NSApp.keyWindow;
+    if (key && key != _window) {
+        [key performClose:sender];
+    } else if (session.is_query_tab(session.active())) {
+        [_view closeQueryAtIndex:session.active()];
+    } else {
+        [_window performClose:sender];
+    }
+}
+
+- (void)nextTab:(id)sender {
+    app().session.step_tab(1);
+    [_view syncWorkspace];
+}
+
+- (void)previousTab:(id)sender {
+    app().session.step_tab(-1);
+    [_view syncWorkspace];
 }
 
 - (void)nextTable:(id)sender {

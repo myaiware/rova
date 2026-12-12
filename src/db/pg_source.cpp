@@ -13,6 +13,7 @@
 namespace rova {
 
 using detail::copy_cstr;
+using detail::wipe;
 using detail::cstr_view;
 
 namespace {
@@ -416,16 +417,20 @@ void PgSource::run_worker() {}
 
 #endif
 
+// Also wipes the copied conninfo, which can hold a password, once no worker can read it.
 void PgSource::cancel_and_wait() {
-    if (!worker_running_) {
-        return;
+    if (worker_running_) {
+        cancel_.store(true);
+        send_cancel();
+        pthread_join(worker_, nullptr);
+        worker_running_ = false;
+        cancel_.store(false, std::memory_order_release);
+        busy_.store(false, std::memory_order_release);
     }
-    cancel_.store(true);
-    send_cancel();
-    pthread_join(worker_, nullptr);
-    worker_running_ = false;
-    cancel_.store(false, std::memory_order_release);
-    busy_.store(false, std::memory_order_release);
+    if (conninfo_ != nullptr) {
+        wipe(conninfo_, strlen(conninfo_));
+        conninfo_ = nullptr;
+    }
 }
 
 bool PgSource::query_async(const char* conninfo, StrView sql, TableStore* dst) {

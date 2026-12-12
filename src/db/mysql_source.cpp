@@ -19,6 +19,7 @@
 namespace rova {
 
 using detail::copy_cstr;
+using detail::wipe;
 using detail::cstr_view;
 
 namespace {
@@ -801,15 +802,20 @@ void MysqlSource::run_worker() {}
 
 #endif
 
+// Also wipes the decoded URL, which can hold a password, once no worker can read it.
 void MysqlSource::cancel_and_wait() {
-    if (!worker_running_) {
-        return;
+    if (worker_running_) {
+        cancel_.store(true, std::memory_order_release);
+        pthread_join(worker_, nullptr);
+        worker_running_ = false;
+        cancel_.store(false, std::memory_order_release);
+        busy_.store(false, std::memory_order_release);
     }
-    cancel_.store(true, std::memory_order_release);
-    pthread_join(worker_, nullptr);
-    worker_running_ = false;
-    cancel_.store(false, std::memory_order_release);
-    busy_.store(false, std::memory_order_release);
+    if (url_buf_ != nullptr) {
+        wipe(url_buf_, kUrlBytes);
+        url_buf_ = nullptr;
+        url_ = {};
+    }
 }
 
 bool MysqlSource::query_async(const char* url, StrView sql, TableStore* dst) {
@@ -832,6 +838,7 @@ bool MysqlSource::query_async(const char* url, StrView sql, TableStore* dst) {
         return false;
     }
     char* url_buf = static_cast<char*>(scratch_.alloc(kUrlBytes, 1));
+    url_buf_ = url_buf;
     sql_ = static_cast<char*>(scratch_.alloc(static_cast<size_t>(sql.len) + 1, 1));
     if (url_buf == nullptr || sql_ == nullptr) {
         copy_cstr(error_, sizeof error_, "Query too long");

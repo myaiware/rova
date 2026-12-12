@@ -79,7 +79,7 @@ bool prepare(const Options& options) {
     if (!renderer_init(a.metal, a.renderer, options.scale)) {
         return false;
     }
-    session.set_viewport_all(headless_viewport(options));
+    session.set_window(headless_viewport(options));
     session.set_char_width_all(a.renderer.atlas().advance_pt());
 
     if (database) {

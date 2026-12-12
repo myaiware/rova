@@ -1,4 +1,4 @@
-// Drives Rova's connection and Run SQL sheets from inside the app, so it needs no Accessibility permission.
+// Drives Rova's connection and Run SQL sheets and the query tabs from inside the app, so it needs no Accessibility permission.
 // scripts/ui_harness.sh injects it with DYLD_INSERT_LIBRARIES; its usage text lists the scenarios and variables.
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
@@ -562,6 +562,121 @@ static void addCleanup(void) {
     addCloseSheet();
 }
 
+static BOOL menuEnabled(NSString* menuTitle, NSString* itemTitle) {
+    NSMenu* menu = [NSApp.mainMenu itemWithTitle:menuTitle].submenu;
+    [menu update];
+    NSInteger index = [menu indexOfItemWithTitle:itemTitle];
+    return index >= 0 && [menu itemAtIndex:index].isEnabled;
+}
+
+static NSTextView* queryEditor(void) {
+    return (NSTextView*)find(mainWindow().contentView, @"query.editor");
+}
+
+static BOOL editorShown(void) {
+    NSTextView* editor = queryEditor();
+    return editor && !editor.enclosingScrollView.hidden && mainWindow().firstResponder == editor;
+}
+
+static void setEditorText(NSString* text, NSRange selection) {
+    NSTextView* editor = queryEditor();
+    [editor selectAll:nil];
+    [editor insertText:text replacementRange:editor.selectedRange];
+    editor.selectedRange = selection;
+}
+
+static NSString* activeColumn(uint32_t col) {
+    rova::TableStore& store = rova::app().session.active_tab().store;
+    if (col >= store.column_count()) {
+        return @"";
+    }
+    rova::StrView name = store.column(col).name;
+    return [[NSString alloc] initWithBytes:name.ptr length:name.len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSString* activeCell(uint64_t row, uint32_t col) {
+    rova::TableStore& store = rova::app().session.active_tab().store;
+    if (row >= store.row_count() || col >= store.column_count()) {
+        return @"";
+    }
+    rova::StrView value = store.cell(row, col).text;
+    return [[NSString alloc] initWithBytes:value.ptr length:value.len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSString* workspaceStatus(void) {
+    rova::app().session.refresh();
+    rova::StrView status = rova::app().session.workspace_chrome().status;
+    return [[NSString alloc] initWithBytes:status.ptr length:status.len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static BOOL queryDone(void) {
+    rova::Session& session = rova::app().session;
+    rova::LoadState state = session.active_tab().store.load_state();
+    session.refresh();
+    return !session.query_running(session.active()) &&
+           (state == rova::LoadState::Done || state == rova::LoadState::Failed);
+}
+
+// Waits for the editor of the active query tab, failing after about 2 s.
+static Step waitEditor(NSString* what) {
+    return ^BOOL {
+        if (editorShown()) {
+            gWait = 0;
+            expect(YES, what);
+            return YES;
+        }
+        if (!ticks(40)) {
+            return NO;
+        }
+        expect(NO, what);
+        return YES;
+    };
+}
+
+static Step waitQuery(NSString* column, NSString* firstCell, uint64_t rows) {
+    return ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        uint64_t got = rova::app().session.active_tab().store.row_count();
+        bool match = [activeColumn(0) isEqualToString:column] && [activeCell(0, 0) isEqualToString:firstCell] && got == rows;
+        // A posted key event can still be in the queue, with the previous result on screen.
+        if (!match && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        say(@"result column %@, first cell %@, %llu rows, status %@", activeColumn(0), activeCell(0, 0),
+            (unsigned long long)got, workspaceStatus());
+        expect(match, [NSString stringWithFormat:@"the query returns %@ = %@ in %llu rows", column, firstCell,
+                                          (unsigned long long)rows]);
+        return YES;
+    };
+}
+
+// A query tab on the open server connection: the statement at the cursor runs on the tab's own connection.
+static void addServerQuery(NSString* name, NSString* sql, NSString* column, NSString* value) {
+    NSString* rowsKey = [name stringByAppendingString:@" database rows"];
+    add([name stringByAppendingString:@" new query"], ^BOOL {
+        gVars[rowsKey] = @(dbStore().row_count());
+        return menuAction(@"Query", @"New Query");
+    });
+    add([name stringByAppendingString:@" editor"], waitEditor([name stringByAppendingString:@" query tab shows its editor"]));
+    add([name stringByAppendingString:@" run"], ^BOOL {
+        setEditorText(sql, NSMakeRange(sql.length, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add([name stringByAppendingString:@" result"], waitQuery(column, value, 1));
+    add([name stringByAppendingString:@" close query"], ^BOOL {
+        return menuAction(@"File", @"Close Query");
+    });
+    add([name stringByAppendingString:@" back to the database tab"], ^BOOL {
+        expect(rova::app().session.active() == rova::kDatabaseTab && dbStore().load_state() == rova::LoadState::Done &&
+                   dbStore().row_count() == [gVars[rowsKey] unsignedLongLongValue],
+               [name stringByAppendingString:@" closing the query tab shows the database tab with its rows"]);
+        return YES;
+    });
+}
+
 static void addCreate(Server* pg, Server* my) {
     NSString* sqlitePath = @(getenv("ROVA_UI_SQLITE") ?: "");
     NSString* pgPassword = pg[@"password"];
@@ -844,6 +959,7 @@ static void addCreate(Server* pg, Server* my) {
         shoot(mainWindow(), @"07_sql_result");
         return YES;
     });
+    addServerQuery(@"mysql", @"SELECT 1;\nSELECT 'it\\'s;' AS quoted", @"quoted", @"it's;");
     add(@"connect to pg", ^BOOL {
         NSMenu* file = [NSApp.mainMenu itemWithTitle:@"File"].submenu;
         NSMenu* saved = [file itemWithTitle:@"Connect To"].submenu;
@@ -871,6 +987,7 @@ static void addCreate(Server* pg, Server* my) {
         shoot(mainWindow(), @"08_pg_grid");
         return YES;
     });
+    addServerQuery(@"pg", @"SELECT 1;\nSELECT $fn$a;b$fn$ AS dollar", @"dollar", @"a;b");
     add(@"manage", ^BOOL {
         return menuAction(@"File", @"Manage Connections…");
     });
@@ -1175,6 +1292,165 @@ static void addSummary(void) {
     });
 }
 
+static void pressControlTab(NSWindow* window, BOOL shift) {
+    NSEventModifierFlags flags = NSEventModifierFlagControl | (shift ? NSEventModifierFlagShift : 0);
+    NSEvent* (^key)(NSEventType) = ^NSEvent*(NSEventType type) {
+        return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags
+                               timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                                 context:nil characters:@"\t" charactersIgnoringModifiers:@"\t" isARepeat:NO keyCode:48];
+    };
+    [NSApp postEvent:key(NSEventTypeKeyDown) atStart:NO];
+    [NSApp postEvent:key(NSEventTypeKeyUp) atStart:NO];
+}
+
+// Waits until the active tab is gVars[key], failing after about 1 s.
+static Step waitActive(NSString* key, NSString* what) {
+    return ^BOOL {
+        if (!gVars[@"pressed tab"]) {
+            return YES;
+        }
+        bool there = rova::app().session.active() == [gVars[key] unsignedIntValue];
+        if (!there && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(there, what);
+        return YES;
+    };
+}
+
+static void addQuery(void) {
+    NSString* sqlitePath = @(getenv("ROVA_UI_SQLITE") ?: "");
+    NSString* script = @"SELECT name FROM people ORDER BY id;\n\n-- count\nSELECT count(*) AS n FROM people;\n";
+    add(@"open sqlite", ^BOOL {
+        expect(!menuEnabled(@"Query", @"New Query"), @"New Query needs an open database");
+        rova::Session& session = rova::app().session;
+        expect(session.open_sqlite(sqlitePath.fileSystemRepresentation, nullptr), @"the SQLite file opens");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return YES;
+    });
+    add(@"new query", ^BOOL {
+        return menuAction(@"Query", @"New Query");
+    });
+    add(@"editor", waitEditor(@"New Query shows a focused editor"));
+    add(@"hint", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.is_query_tab(session.active()) && session.visible_tab_count() == 3 && !session.shows_grid(),
+               @"the query tab is the third tab and shows the run hint");
+        expect(menuEnabled(@"File", @"Close Query"), @"⌘W closes the query tab");
+        setEditorText(script, NSMakeRange(script.length, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"statement at the cursor", waitQuery(@"n", @"3", 1));
+    add(@"run the selection", ^BOOL {
+        shoot(mainWindow(), @"10_query");
+        queryEditor().selectedRange = [script rangeOfString:@"SELECT name FROM people ORDER BY id"];
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"selection result", waitQuery(@"name", @"Lan", 3));
+    add(@"command return", ^BOOL {
+        if (NSApp.keyWindow != mainWindow()) {
+            skip(@"⌘↩ in the editor runs the query", @"Rova is not the active app");
+            return YES;
+        }
+        queryEditor().selectedRange = NSMakeRange(script.length, 0);
+        pressReturn(mainWindow(), NSEventModifierFlagCommand);
+        gVars[@"pressed"] = @YES;
+        return YES;
+    });
+    add(@"command return result", ^BOOL {
+        if (!gVars[@"pressed"]) {
+            return YES;
+        }
+        return waitQuery(@"n", @"3", 1)();
+    });
+    add(@"several statements", ^BOOL {
+        setEditorText(@"SELECT 1; SELECT 2", NSMakeRange(0, 18));
+        menuAction(@"Query", @"Run Query");
+        NSString* status = workspaceStatus();
+        expect([status containsString:@"2 statements"], [@"a selection of two statements is refused: " stringByAppendingString:status]);
+        setEditorText(@"SELEC 1", NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"syntax error", ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        NSString* status = workspaceStatus();
+        expect(rova::app().session.active_tab().store.load_state() == rova::LoadState::Failed &&
+                   [status containsString:@"syntax error"],
+               [@"a bad statement fails with the server message: " stringByAppendingString:status]);
+        gVars[@"first"] = @(rova::app().session.active());
+        return menuAction(@"Query", @"New Query");
+    });
+    add(@"second editor", waitEditor(@"a second query tab gets its own editor"));
+    add(@"second query", ^BOOL {
+        expect(queryEditor().string.length == 0, @"the second editor starts empty");
+        setEditorText(@"SELECT city AS two FROM people WHERE id = 2", NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"second result", waitQuery(@"two", @"Đà Nẵng", 1));
+    add(@"control tab", ^BOOL {
+        gVars[@"second"] = @(rova::app().session.active());
+        gVars[@"undo"] = queryEditor().undoManager;
+        gVars[@"bench"] = @(rova::kBenchmarkTab);
+        if (NSApp.keyWindow != mainWindow()) {
+            skip(@"⌃⇥ and ⌃⇧⇥ switch tabs", @"Rova is not the active app");
+            return YES;
+        }
+        gVars[@"pressed tab"] = @YES;
+        pressControlTab(mainWindow(), NO);
+        return YES;
+    });
+    add(@"control tab wraps", waitActive(@"bench", @"⌃⇥ in the editor wraps from the last tab to the first"));
+    add(@"control shift tab", ^BOOL {
+        if (gVars[@"pressed tab"]) {
+            pressControlTab(mainWindow(), YES);
+        }
+        return YES;
+    });
+    add(@"control shift tab back", waitActive(@"second", @"⌃⇧⇥ in the grid goes back to the last tab"));
+    add(@"previous tab", ^BOOL {
+        return menuAction(@"Window", @"Show Previous Tab");
+    });
+    add(@"first tab again", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.active() == [gVars[@"first"] unsignedIntValue], @"Show Previous Tab goes back to the first query");
+        expect([queryEditor().string isEqualToString:@"SELEC 1"], @"the first tab keeps its text");
+        expect(queryEditor().undoManager != gVars[@"undo"] && queryEditor().undoManager.canUndo,
+               @"each tab has its own undo history");
+        expect(session.active_tab().store.load_state() == rova::LoadState::Failed, @"each tab keeps its own result");
+        return menuAction(@"File", @"Close Query");
+    });
+    add(@"closed", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.visible_tab_count() == 3 && session.active() == [gVars[@"second"] unsignedIntValue],
+               @"closing a query tab shows its neighbour");
+        return menuAction(@"File", @"Close Database");
+    });
+    add(@"query outlives the database tab", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.is_query_tab(session.active()) && session.db_kind() == rova::DbKind::None,
+               @"Close Database leaves the query tab open");
+        setEditorText(@"SELECT 7 AS seven", NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add(@"query after close", waitQuery(@"seven", @"7", 1));
+    add(@"close last", ^BOOL {
+        shoot(mainWindow(), @"11_query");
+        return menuAction(@"File", @"Close Query");
+    });
+    add(@"editor hidden", ^BOOL {
+        rova::Session& session = rova::app().session;
+        NSTextView* editor = queryEditor();
+        expect(session.active() == rova::kBenchmarkTab && session.visible_tab_count() == 1 &&
+                   editor.enclosingScrollView.hidden && mainWindow().firstResponder == mainWindow().contentView,
+               @"closing the last query tab hides the editor and focuses the grid");
+        expect(!menuEnabled(@"Query", @"New Query"), @"New Query is off again without a database");
+        return YES;
+    });
+}
+
 // Removes what failed runs left under the scratch service; it fails instead of showing a Keychain prompt.
 static void purgeKeychain(void) {
     NSString* service = @(getenv("ROVA_KEYCHAIN_SERVICE"));
@@ -1258,6 +1534,8 @@ static BOOL buildScenario(NSString* which) {
         addRemoveFail();
     } else if ([which isEqualToString:@"summary"]) {
         addSummary();
+    } else if ([which isEqualToString:@"query"]) {
+        addQuery();
     } else if ([which isEqualToString:@"cleanup"]) {
         addCleanup();
     } else {
