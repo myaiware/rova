@@ -32,11 +32,11 @@ inline void wipe(char* p, size_t n) {
     }
 }
 
-// Upper case first word of a statement after whitespace and comments; empty when it starts with something else.
+// Upper case first word of a statement after whitespace, comments and opening parentheses.
 inline void copy_statement_tag(StrView sql, char* out, size_t cap, bool hash_comments) {
     uint32_t i = 0;
     for (;;) {
-        while (i < sql.len && (sql.ptr[i] == ' ' || (sql.ptr[i] >= '\t' && sql.ptr[i] <= '\r'))) {
+        while (i < sql.len && (sql.ptr[i] == ' ' || sql.ptr[i] == '(' || (sql.ptr[i] >= '\t' && sql.ptr[i] <= '\r'))) {
             i++;
         }
         const bool line = (i + 1 < sql.len && sql.ptr[i] == '-' && sql.ptr[i + 1] == '-') ||

@@ -1059,44 +1059,6 @@ void* MysqlSource::worker_main(void* self) {
     return nullptr;
 }
 
-namespace {
-
-// First keyword of the statement in upper case, after whitespace, comments and opening parentheses.
-void statement_tag(StrView sql, char* tag, size_t cap) {
-    uint32_t i = 0;
-    while (i < sql.len) {
-        const char c = sql.ptr[i];
-        if (is_space(c) || c == '(' || c == ';') {
-            i++;
-        } else if (c == '#' || (c == '-' && i + 1 < sql.len && sql.ptr[i + 1] == '-')) {
-            while (i < sql.len && sql.ptr[i] != '\n') {
-                i++;
-            }
-        } else if (c == '/' && i + 1 < sql.len && sql.ptr[i + 1] == '*') {
-            i += 2;
-            while (i < sql.len && !(sql.ptr[i] == '*' && i + 1 < sql.len && sql.ptr[i + 1] == '/')) {
-                i++;
-            }
-            i = i < sql.len ? i + 2 : sql.len;
-        } else {
-            break;
-        }
-    }
-    size_t n = 0;
-    while (i < sql.len && n + 1 < cap) {
-        char c = sql.ptr[i];
-        if (c >= 'a' && c <= 'z') {
-            c = static_cast<char>(c - 'a' + 'A');
-        } else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
-            break;
-        }
-        tag[n++] = c;
-        i++;
-    }
-    tag[n] = '\0';
-}
-
-}  // namespace
 
 MysqlSession::~MysqlSession() { close(); }
 
@@ -1192,7 +1154,7 @@ bool MysqlSession::run_async(StrView sql, TableStore* dst) {
     memcpy(sql_, sql.ptr, sql.len);
     sql_[sql.len] = '\0';
     sql_len_ = sql.len;
-    statement_tag(sql, tag_, sizeof tag_);
+    detail::copy_statement_tag(sql, tag_, sizeof tag_, true);
     dst->reset();
     summary_ = {};
     target_ = dst;
