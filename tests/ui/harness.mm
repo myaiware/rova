@@ -604,6 +604,7 @@ static NSString* activeCell(uint64_t row, uint32_t col) {
 }
 
 static NSString* workspaceStatus(void) {
+    rova::app().session.refresh();
     rova::StrView status = rova::app().session.workspace_chrome().status;
     return [[NSString alloc] initWithBytes:status.ptr length:status.len encoding:NSUTF8StringEncoding] ?: @"";
 }
@@ -1288,6 +1289,33 @@ static void addSummary(void) {
     });
 }
 
+static void pressControlTab(NSWindow* window, BOOL shift) {
+    NSEventModifierFlags flags = NSEventModifierFlagControl | (shift ? NSEventModifierFlagShift : 0);
+    NSEvent* (^key)(NSEventType) = ^NSEvent*(NSEventType type) {
+        return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags
+                               timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                                 context:nil characters:@"\t" charactersIgnoringModifiers:@"\t" isARepeat:NO keyCode:48];
+    };
+    [NSApp postEvent:key(NSEventTypeKeyDown) atStart:NO];
+    [NSApp postEvent:key(NSEventTypeKeyUp) atStart:NO];
+}
+
+// Waits until the active tab is gVars[key], failing after about 1 s.
+static Step waitActive(NSString* key, NSString* what) {
+    return ^BOOL {
+        if (!gVars[@"pressed tab"]) {
+            return YES;
+        }
+        bool there = rova::app().session.active() == [gVars[key] unsignedIntValue];
+        if (!there && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(there, what);
+        return YES;
+    };
+}
+
 static void addQuery(void) {
     NSString* sqlitePath = @(getenv("ROVA_UI_SQLITE") ?: "");
     NSString* script = @"SELECT name FROM people ORDER BY id;\n\n-- count\nSELECT count(*) AS n FROM people;\n";
@@ -1359,9 +1387,27 @@ static void addQuery(void) {
         return menuAction(@"Query", @"Run Query");
     });
     add(@"second result", waitQuery(@"two", @"Đà Nẵng", 1));
-    add(@"previous tab", ^BOOL {
+    add(@"control tab", ^BOOL {
         gVars[@"second"] = @(rova::app().session.active());
         gVars[@"undo"] = queryEditor().undoManager;
+        gVars[@"bench"] = @(rova::kBenchmarkTab);
+        if (NSApp.keyWindow != mainWindow()) {
+            skip(@"⌃⇥ and ⌃⇧⇥ switch tabs", @"Rova is not the active app");
+            return YES;
+        }
+        gVars[@"pressed tab"] = @YES;
+        pressControlTab(mainWindow(), NO);
+        return YES;
+    });
+    add(@"control tab wraps", waitActive(@"bench", @"⌃⇥ in the editor wraps from the last tab to the first"));
+    add(@"control shift tab", ^BOOL {
+        if (gVars[@"pressed tab"]) {
+            pressControlTab(mainWindow(), YES);
+        }
+        return YES;
+    });
+    add(@"control shift tab back", waitActive(@"second", @"⌃⇧⇥ in the grid goes back to the last tab"));
+    add(@"previous tab", ^BOOL {
         return menuAction(@"Window", @"Show Previous Tab");
     });
     add(@"first tab again", ^BOOL {
