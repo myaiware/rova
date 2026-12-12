@@ -261,7 +261,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         case kTagNewQuery:
             return session.can_open_query_tab();
         case kTagClose:
-            item.title = session.is_query_tab(session.active()) ? @"Close Query" : @"Close Window";
+            item.title = (!NSApp.keyWindow || NSApp.keyWindow == _window) && session.is_query_tab(session.active())
+                             ? @"Close Query"
+                             : @"Close Window";
             return YES;
         case kTagNextTab:
         case kTagPreviousTab:
@@ -429,7 +431,10 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 - (void)closeTabOrWindow:(id)sender {
     Session& session = app().session;
-    if (session.is_query_tab(session.active())) {
+    NSWindow* key = NSApp.keyWindow;
+    if (key && key != _window) {
+        [key performClose:sender];
+    } else if (session.is_query_tab(session.active())) {
         [_view closeQueryAtIndex:session.active()];
     } else {
         [_window performClose:sender];
