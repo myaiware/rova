@@ -32,6 +32,45 @@ inline void wipe(char* p, size_t n) {
     }
 }
 
+// Upper case first word of a statement after whitespace and comments; empty when it starts with something else.
+inline void copy_statement_tag(StrView sql, char* out, size_t cap, bool hash_comments) {
+    uint32_t i = 0;
+    for (;;) {
+        while (i < sql.len && (sql.ptr[i] == ' ' || (sql.ptr[i] >= '\t' && sql.ptr[i] <= '\r'))) {
+            i++;
+        }
+        const bool line = (i + 1 < sql.len && sql.ptr[i] == '-' && sql.ptr[i + 1] == '-') ||
+                          (hash_comments && i < sql.len && sql.ptr[i] == '#');
+        if (line) {
+            while (i < sql.len && sql.ptr[i] != '\n') {
+                i++;
+            }
+            continue;
+        }
+        if (i + 1 < sql.len && sql.ptr[i] == '/' && sql.ptr[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < sql.len && !(sql.ptr[i] == '*' && sql.ptr[i + 1] == '/')) {
+                i++;
+            }
+            i = i + 2 <= sql.len ? i + 2 : sql.len;
+            continue;
+        }
+        break;
+    }
+    size_t n = 0;
+    while (i < sql.len && n + 1 < cap) {
+        const char c = sql.ptr[i++];
+        if (c >= 'a' && c <= 'z') {
+            out[n++] = static_cast<char>(c - 'a' + 'A');
+        } else if ((c >= 'A' && c <= 'Z') || c == '_') {
+            out[n++] = c;
+        } else {
+            break;
+        }
+    }
+    out[n] = '\0';
+}
+
 inline bool put_cell(TableStore* store, CellSlice* slot, CellKind kind, const char* p, size_t n) {
     if (kind == CellKind::Null) {
         *slot = make_cell(0, 0, CellKind::Null);
