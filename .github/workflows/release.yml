@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  build:
+    name: macOS Apple Silicon
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^project(Rova VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+          if [ -z "$version" ]; then
+            echo "::error::No project version in CMakeLists.txt"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in CMakeLists.txt"
+            exit 1
+          fi
+          echo "dmg=Rova_${version}_aarch64.dmg" >> "$GITHUB_OUTPUT"
+
+      # The app loads libpq and libmysqlclient from these Homebrew paths at runtime, so the readme names the same formulas.
+      - name: Install the build tools and client libraries
+        run: brew install ninja libpq mysql-client@8.4
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DROVA_BUILD_TESTS=OFF \
+            -DROVA_MYSQL_PREFIX="$(brew --prefix mysql-client@8.4)"
+          cmake --build build
+          codesign --verify --deep --strict --verbose=2 build/Rova.app
+
+      - name: Disk image
+        env:
+          DMG: ${{ steps.version.outputs.dmg }}
+        run: |
+          mkdir dmg
+          ditto build/Rova.app dmg/Rova.app
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname Rova -srcfolder dmg -fs HFS+ -format UDZO -ov "$DMG"
+
+      - name: Upload to the draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DMG: ${{ steps.version.outputs.dmg }}
+          BODY: |
+            Unsigned build
+            macOS: open it once, then allow it in System Settings, Privacy & Security
+            PostgreSQL needs `brew install libpq`, MySQL needs `brew install mysql-client@8.4`
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$DMG" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$DMG" --draft --verify-tag --title "Rova $GITHUB_REF_NAME" --notes "$BODY"
+          fi
+
+      # A manual run keeps the disk image as a workflow artifact.
+      - name: Workflow artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.dmg }}
+          path: ${{ steps.version.outputs.dmg }}
