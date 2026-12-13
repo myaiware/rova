@@ -1,4 +1,5 @@
 #include "core/arena.hpp"
+#include "core/edit_set.hpp"
 #include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "core/text.h"
@@ -1828,6 +1829,50 @@ static void test_schema_model() {
     CHECK(m.empty() && m.visible_count() == 0 && m.row_of(0) == kNoNode && m.object_of(0) == kNoNode);
 }
 
+static void test_edit_set() {
+    using namespace rova;
+    EditSet edits;
+    CHECK(edits.count() == 0 && edits.find(0, 0) == nullptr && edits.lower_bound(5) == 0 && !edits.remove(1, 1));
+    CHECK(edits.set(7, 2, {"b", 1}, false));
+    CHECK(edits.set(3, 4, {"it's", 4}, false));
+    CHECK(edits.set(7, 0, {nullptr, 0}, true));
+    CHECK(edits.set(3, 1, {"", 0}, false));
+    CHECK(edits.count() == 4 && edits.row_count() == 2);
+    const uint64_t rows[] = {3, 3, 7, 7};
+    const uint32_t cols[] = {1, 4, 0, 2};
+    for (uint32_t i = 0; i < edits.count(); ++i) {
+        CHECK(edits.edit(i).row == rows[i] && edits.edit(i).col == cols[i]);
+        CHECK(edits.edit(i).value[edits.edit(i).len] == '\0');
+    }
+    const PendingEdit* null_edit = edits.find(7, 0);
+    CHECK(null_edit != nullptr && null_edit->kind == CellKind::Null && null_edit->len == 0);
+    const PendingEdit* empty = edits.find(3, 1);
+    CHECK(empty != nullptr && empty->kind == CellKind::Text && empty->len == 0);
+    CHECK(edits.set(3, 4, {"later", 5}, false) && edits.count() == 4);
+    const PendingEdit* replaced = edits.find(3, 4);
+    CHECK(replaced != nullptr && replaced->len == 5 && memcmp(replaced->value, "later", 6) == 0);
+    CHECK(edits.lower_bound(4) == 2 && edits.lower_bound(7) == 2 && edits.lower_bound(8) == 4);
+    CHECK(!edits.set(9, 0, {"a\0b", 3}, false) && edits.refusal() == EditRefusal::NulByte && edits.count() == 4);
+    CHECK(edits.remove(3, 1) && edits.find(3, 1) == nullptr && edits.count() == 3 && edits.row_count() == 2);
+    CHECK(edits.set(1, 0, {"x", 1}, false) && edits.refusal() == EditRefusal::None);
+    edits.clear(false);
+    CHECK(edits.count() == 0 && edits.find(1, 0) == nullptr);
+    CHECK(edits.set(2, 2, {"again", 5}, false) && edits.find(2, 2) != nullptr);
+    edits.clear(true);
+    CHECK(edits.count() == 0 && edits.set(5, 5, {"after purge", 11}, false) && edits.count() == 1);
+    edits.clear(true);
+    for (uint32_t i = 0; i < kMaxPendingEdits; ++i) {
+        if (!edits.set(i, 0, {"v", 1}, false)) {
+            CHECK(false);
+            break;
+        }
+    }
+    CHECK(edits.count() == kMaxPendingEdits && !edits.set(kMaxPendingEdits, 0, {"v", 1}, false) &&
+          edits.refusal() == EditRefusal::Full);
+    CHECK(edits.set(0, 0, {"replace still works", 19}, false));
+    edits.clear(true);
+}
+
 static void test_catalog_sql() {
     char out[64];
     uint32_t len = 0;
@@ -2125,6 +2170,7 @@ int main() {
     test_catalog_pg();
     test_catalog_mysql();
     test_row_format();
+    test_edit_set();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
