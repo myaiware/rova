@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "app_state.hpp"
+#include "render/hud.hpp"
 
 typedef BOOL (^Step)(void);
 typedef NSDictionary<NSString*, NSString*> Server;
@@ -235,6 +236,11 @@ static void shoot(NSWindow* window, NSString* name) {
     }
     const char* capture = getenv("ROVA_UI_CAPTURE");
     if (capture && !strcmp(capture, "1")) {
+        // A window behind other apps gets no display link ticks, so draw the frame the capture should show.
+        if ([window.contentView respondsToSelector:sel_registerName("renderMain:")]) {
+            ((void (*)(id, SEL, uint64_t))objc_msgSend)(window.contentView, sel_registerName("renderMain:"),
+                                                       rova::monotonic_ns());
+        }
         NSString* request = [gDir stringByAppendingPathComponent:@"shot.req"];
         NSString* ack = [gDir stringByAppendingPathComponent:@"shot.ack"];
         [[NSFileManager defaultManager] removeItemAtPath:ack error:nil];
@@ -2511,6 +2517,23 @@ static void addTable(void) {
         expect([workspaceStatus() containsString:@"one condition"] && session.active_tab().store.row_count() == 2,
                [NSString stringWithFormat:@"a filter with a second statement does not run (%@)", workspaceStatus()]);
         expect(execSqlite(path, "SELECT 1 FROM people"), @"the people table is still there");
+        return YES;
+    });
+    add(@"bad filter", filterCommand(@"id >", @selector(insertNewline:)));
+    add(@"bad filter error", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const BOOL failed = !session.query_running(session.active()) &&
+                            session.active_tab().store.load_state() == rova::LoadState::Failed;
+        if (!failed && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        NSString* placeholder = viewText(session.workspace_chrome().placeholder);
+        expect(failed && [placeholder containsString:@"syntax error"] && !session.shows_grid() &&
+                   [workspaceStatus() containsString:@"syntax error"],
+               [NSString stringWithFormat:@"a bad filter shows its error in place of the rows (%@)", placeholder]);
+        shoot(mainWindow(), @"31_table_error");
         return YES;
     });
     add(@"esc", filterCommand(nil, @selector(cancelOperation:)));
