@@ -122,7 +122,9 @@ uint32_t ErView::build(GlyphAtlas& atlas, uint32_t selected, GpuQuad* out, uint3
 
     Emitter em = {out, capacity, 0};
     const float scale = viewport_.scale;
-    em.solid(0, 0, std::round(viewport_.width_pt * scale), std::round(viewport_.height_pt * scale), kBg);
+    const float width_px = std::round(viewport_.width_pt * scale);
+    const float height_px = std::round(viewport_.height_pt * scale);
+    em.solid(0, 0, width_px, height_px, kBg);
     if (diagram_ == nullptr) {
         return em.count;
     }
@@ -145,6 +147,10 @@ uint32_t ErView::build(GlyphAtlas& atlas, uint32_t selected, GpuQuad* out, uint3
         }
         for (uint32_t i = 0; i < e.segment_count; ++i) {
             const ErSegment& s = d.segment(e.first_segment + i);
+            if (std::max(s.x0, s.x1) < left - 1 || std::min(s.x0, s.x1) > right + 1 ||
+                std::max(s.y0, s.y1) < top - 1 || std::min(s.y0, s.y1) > bottom + 1) {
+                continue;
+            }
             const float x0 = snap(px_x(s.x0));
             const float y0 = snap(px_y(s.y0));
             const float x1 = snap(px_x(s.x1));
@@ -199,13 +205,13 @@ uint32_t ErView::build(GlyphAtlas& atlas, uint32_t selected, GpuQuad* out, uint3
         for (uint32_t t = 0; t < b.text_count; ++t) {
             const ErText& text = d.text(b.first_text + t);
             const float row_top = std::round(px_y(text.y));
-            if (row_top > y1 || row_top + row_px < y0) {
+            const float pen_x = std::round(px_x(text.x));
+            if (row_top > height_px || row_top + row_px < 0 || pen_x > width_px) {
                 continue;
             }
             collect_run(run, text.text.ptr, text.text.len, text.max_cells);
             const float line_top = row_top + std::round((row_px - line_h) * 0.5f);
-            emit_run(em, atlas, run, text_face(text.style), text_color(text.style), std::round(px_x(text.x)),
-                     line_top);
+            emit_run(em, atlas, run, text_face(text.style), text_color(text.style), pen_x, line_top);
         }
     }
     return em.count;

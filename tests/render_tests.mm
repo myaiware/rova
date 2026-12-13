@@ -1188,6 +1188,60 @@ static void make_er_fixture(ErFixture& f, float advance_pt) {
     CHECK(f.diagram.layout(f.model, er_metrics(advance_pt)));
 }
 
+// Tables with keys to earlier tables, some to later ones (cycles) and some to themselves.
+static void make_random_er(ErFixture& f, uint32_t tables, float advance_pt) {
+    constexpr uint32_t kMaxTables = 400;
+    static char names[kMaxTables][8];
+    static char key_names[kMaxTables * 3][12];
+    static const char* const columns[] = {"id", "customer_id", "status", "created_at", "amount", "note_text"};
+    static const char* catalog[kMaxTables * 6 * kCatalogColumns];
+    static const char* keys[kMaxTables * 3 * kKeysColumns];
+    CHECK(tables <= kMaxTables);
+    uint32_t cat_rows = 0;
+    uint32_t key_rows = 0;
+    uint32_t seed = 7;
+    auto next = [&](uint32_t bound) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % bound;
+    };
+    for (uint32_t t = 0; t < tables; ++t) {
+        snprintf(names[t], sizeof names[t], "t%03u", t);
+        for (uint32_t c = 0; c < 2 + t % 5; ++c) {
+            const char** row = catalog + cat_rows++ * kCatalogColumns;
+            row[0] = "public";
+            row[1] = names[t];
+            row[2] = "table";
+            row[3] = columns[c];
+            row[4] = c == 0 ? "bigint" : "character varying";
+            row[5] = c % 2 == 0 ? "1" : "0";
+            row[6] = c == 0 ? "1" : nullptr;
+        }
+    }
+    for (uint32_t t = 1; t < tables; ++t) {
+        for (uint32_t k = 0, count = 1 + next(3); k < count; ++k) {
+            const uint32_t pick = next(20);
+            const uint32_t parent = pick == 0 ? t : pick == 1 ? next(tables) : next(t);
+            snprintf(key_names[key_rows], sizeof key_names[key_rows], "f%03u_%u", t, k);
+            const char** row = keys + key_rows * kKeysColumns;
+            row[0] = "public";
+            row[1] = names[t];
+            row[2] = key_names[key_rows];
+            row[3] = "1";
+            row[4] = columns[1 + next(1 + t % 5)];
+            row[5] = "public";
+            row[6] = names[parent];
+            row[7] = "id";
+            ++key_rows;
+        }
+    }
+    CHECK(fill_rows(f.catalog, kCatalogColumns, catalog, cat_rows));
+    CHECK(fill_rows(f.keys, kKeysColumns, keys, key_rows));
+    CHECK(f.schema.build(f.catalog, false));
+    CHECK(f.model.build(f.schema, &f.keys, {"public", 6}, false, false));
+    CHECK(f.model.entity_count() == tables && f.model.relation_count() == key_rows);
+    CHECK(f.diagram.layout(f.model, er_metrics(advance_pt)));
+}
+
 static uint32_t count_flags(const GpuQuad* q, uint32_t n, uint32_t flags) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -1256,16 +1310,27 @@ static void test_er_view() {
     CHECK(view.scroll_x() == view.max_scroll_x() && view.scroll_y() == view.max_scroll_y());
     CHECK(view.max_scroll_x() == d.width() - 160 && view.max_scroll_y() == d.height() - 120);
 
-    // A large diagram builds well under a millisecond.
-    view.set_viewport({1280, 800, 2, 0, 0, 0});
+    // A dense diagram on a large display builds well under a millisecond and within the quads the frame leaves it.
+    ErFixture big;
+    make_random_er(big, 400, atlas.advance_pt());
+    view.set_diagram(&big.diagram);
+    view.set_viewport({2560, 1440, 2, 0, 0, 0});
+    const uint32_t budget = kMaxQuadsPerPass - 1024 - 16384;
+    uint32_t most = 0;
+    uint64_t total = 0;
     const uint64_t start = monotonic_ns();
-    uint32_t sink = 0;
-    for (int i = 0; i < 1000; ++i) {
-        view.scroll_to(i % 7, i % 5);
-        sink += view.build(atlas, i % 4, quads, kMaxQuadsPerPass);
+    const uint32_t kBuilds = big.diagram.box_count();
+    for (uint32_t i = 0; i < kBuilds; ++i) {
+        view.scroll_to(big.diagram.box(i).x - 40, big.diagram.box(i).y - 40);
+        const uint32_t built = view.build(atlas, i, quads, budget);
+        most = std::max(most, built);
+        total += built;
     }
-    const double us = double(monotonic_ns() - start) / 1000.0 / 1000.0;
-    printf("er view ok: %u quads, %.1f us per build\n", sink / 1000, us);
+    const double us = double(monotonic_ns() - start) / 1000.0 / kBuilds;
+    printf("er view ok: %u boxes, %u keys, %.0fx%.0f pt, %llu quads on average, %u at most, %.1f us per build\n",
+           big.diagram.box_count(), big.diagram.edge_count(), big.diagram.width(), big.diagram.height(),
+           (unsigned long long)(total / kBuilds), most, us);
+    CHECK(most < budget);
     CHECK(us < 1000.0);
 }
 
