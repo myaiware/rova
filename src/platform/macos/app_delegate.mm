@@ -510,8 +510,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 // Closing the window quits, so open transactions get the quit question while the window can still stay.
 - (BOOL)windowShouldClose:(NSWindow*)sender {
-    if (sender == _window &&
-        (app().session.open_transaction_count() > 0 || app().session.tabs_with_pending_edits() > 0)) {
+    Session& session = app().session;
+    if (sender == _window && (session.open_transaction_count() > 0 || session.tabs_with_pending_edits() > 0 ||
+                              session.tabs_applying_edits() > 0)) {
         [NSApp terminate:sender];
         return NO;
     }
