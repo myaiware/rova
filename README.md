@@ -19,12 +19,7 @@ Pick `Rova_<version>_aarch64.dmg` from the [latest release](https://github.com/m
 
 The build is not signed yet: open Rova once, then allow it in System Settings, Privacy & Security
 
-SQLite works out of the box, PostgreSQL and MySQL load their client library from Homebrew:
-
-| Database | Install |
-| --- | --- |
-| PostgreSQL | `brew install libpq` |
-| MySQL | `brew install mysql-client@8.4` |
+SQLite, PostgreSQL and MySQL work out of the box: the app carries its own libpq and MySQL client library
 
 ## Build
 
