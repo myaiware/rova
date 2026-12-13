@@ -19,9 +19,16 @@ env:
 
 jobs:
   check:
-    name: Check (macOS)
+    name: Check (macOS, ${{ matrix.libs }} client libraries)
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # homebrew: what a local build uses. embedded: what release.yml ships, built from pinned sources into the app.
+        libs: [homebrew, embedded]
+    env:
+      LIBS: ${{ matrix.libs }}
     defaults:
       run:
         shell: bash
@@ -30,9 +37,25 @@ jobs:
         with:
           persist-credentials: false
 
-      # The same client formulas as release.yml, plus the servers the live tests talk to.
-      - name: Install the build tools, client libraries and test servers
-        run: brew install ninja libpq mysql-client@8.4 postgresql@17 mysql@8.4
+      - name: Install the build tools and test servers
+        run: brew install ninja postgresql@17 mysql@8.4
+
+      - name: Install the Homebrew client libraries
+        if: matrix.libs == 'homebrew'
+        run: brew install libpq mysql-client@8.4
+
+      # Keyed on the script, which pins every source version and checksum.
+      - name: Restore the embedded client libraries
+        if: matrix.libs == 'embedded'
+        id: clientlibs
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/clientlibs
+          key: clientlibs-macos-arm64-${{ hashFiles('scripts/build_client_libs.sh') }}
+
+      - name: Build the embedded client libraries
+        if: matrix.libs == 'embedded' && steps.clientlibs.outputs.cache-hit != 'true'
+        run: scripts/build_client_libs.sh "$RUNNER_TEMP/clientlibs" "$RUNNER_TEMP/clientlibs-work"
 
       - name: Start PostgreSQL and MySQL
         run: |
@@ -57,7 +80,14 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DROVA_WERROR=ON -DROVA_MYSQL_PREFIX="$(brew --prefix mysql-client@8.4)"
+        run: |
+          if [ "$LIBS" = embedded ]; then
+            prefix="$RUNNER_TEMP/clientlibs"
+            libs=(-DROVA_PQ_PREFIX="$prefix" -DROVA_MYSQL_PREFIX="$prefix" -DROVA_EMBED_CLIENT_LIBS=ON)
+          else
+            libs=(-DROVA_MYSQL_PREFIX="$(brew --prefix mysql-client@8.4)")
+          fi
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DROVA_WERROR=ON "${libs[@]}"
 
       - name: Build
         run: cmake --build build 2>&1 | tee build.log
@@ -77,3 +107,10 @@ jobs:
             echo "::error::A live server test was skipped"
             exit 1
           fi
+
+      # The script skips the queries through the bundled copies when these variables are missing.
+      - name: Check the client libraries in the app
+        if: matrix.libs == 'embedded'
+        run: |
+          : "${ROVA_TEST_PG_CONNINFO:?}" "${ROVA_TEST_MYSQL_URL:?}"
+          scripts/check_embedded_app.sh build/Rova.app

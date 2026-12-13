@@ -19,7 +19,7 @@ jobs:
   build:
     name: macOS Apple Silicon
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: write
     defaults:
@@ -44,16 +44,36 @@ jobs:
           fi
           echo "dmg=Rova_${version}_aarch64.dmg" >> "$GITHUB_OUTPUT"
 
-      # The app loads libpq and libmysqlclient from these Homebrew paths at runtime, so the readme names the same formulas.
-      - name: Install the build tools and client libraries
-        run: brew install ninja libpq mysql-client@8.4
+      - name: Install the build tools
+        run: brew install ninja
+
+      # The same cache as ci.yml, so a tag reuses the libraries main was tested with.
+      - name: Restore the client libraries
+        id: clientlibs
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/clientlibs
+          key: clientlibs-macos-arm64-${{ hashFiles('scripts/build_client_libs.sh') }}
+
+      - name: Build the client libraries
+        if: steps.clientlibs.outputs.cache-hit != 'true'
+        run: scripts/build_client_libs.sh "$RUNNER_TEMP/clientlibs" "$RUNNER_TEMP/clientlibs-work"
 
       - name: Build
         run: |
+          prefix="$RUNNER_TEMP/clientlibs"
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DROVA_BUILD_TESTS=OFF \
-            -DROVA_MYSQL_PREFIX="$(brew --prefix mysql-client@8.4)"
+            -DROVA_PQ_PREFIX="$prefix" -DROVA_MYSQL_PREFIX="$prefix" -DROVA_EMBED_CLIENT_LIBS=ON
           cmake --build build
-          codesign --verify --deep --strict --verbose=2 build/Rova.app
+          scripts/check_embedded_app.sh build/Rova.app
+
+      # The MySQL client library is GPL 2.0, so its exact source goes next to the disk image.
+      - name: MySQL source
+        id: source
+        if: github.ref_type == 'tag'
+        run: |
+          path=$(scripts/build_client_libs.sh --mysql-source "$RUNNER_TEMP/clientlibs-work")
+          echo "mysql=$path" >> "$GITHUB_OUTPUT"
 
       - name: Disk image
         env:
@@ -70,15 +90,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           DMG: ${{ steps.version.outputs.dmg }}
+          MYSQL_SOURCE: ${{ steps.source.outputs.mysql }}
           BODY: |
             Unsigned build
             macOS: open it once, then allow it in System Settings, Privacy & Security
-            PostgreSQL needs `brew install libpq`, MySQL needs `brew install mysql-client@8.4`
+            The app carries the MySQL client library (GPL 2.0 with the Universal FOSS Exception), its source is attached
         run: |
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$DMG" --clobber
+            gh release upload "$GITHUB_REF_NAME" "$DMG" "$MYSQL_SOURCE" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$DMG" --draft --verify-tag --title "Rova $GITHUB_REF_NAME" --notes "$BODY"
+            gh release create "$GITHUB_REF_NAME" "$DMG" "$MYSQL_SOURCE" --draft --verify-tag \
+              --title "Rova $GITHUB_REF_NAME" --notes "$BODY"
           fi
 
       # A manual run keeps the disk image as a workflow artifact.
