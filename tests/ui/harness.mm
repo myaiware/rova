@@ -2568,6 +2568,12 @@ static void addTable(void) {
         expect([gridCopy(1) isEqualToString:@"1\tLan\tHà Nội"], [@"Copy Row takes the row as TSV: " stringByAppendingString:gridCopy(1) ?: @"nil"]);
         expect([gridCopy(2) isEqualToString:@"INSERT INTO \"people\" (\"id\", \"name\", \"city\") VALUES (1, 'Lan', 'Hà Nội');"],
                [@"Copy Row as INSERT: " stringByAppendingString:gridCopy(2) ?: @"nil"]);
+        const uint64_t rows = session.active_tab().store.row_count();
+        expect(!menuEnabled(@"Query", @"Begin Transaction") &&
+                   !session.run_transaction_command(session.active(), rova::TxCommand::Begin) &&
+                   !session.has_open_transaction(session.active()) && session.active_tab().store.row_count() == rows &&
+                   rows == 3,
+               @"a table tab offers no transaction, so its rows stay");
         return YES;
     });
     add(@"grid menu", ^BOOL {

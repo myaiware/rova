@@ -519,6 +519,10 @@ bool Session::running_of(const QueryTab& q) {
 }
 
 bool Session::run_transaction_command(uint32_t index, TxCommand command) {
+    // The command would replace the rows of a table tab, which has no statements for a transaction to hold.
+    if (!has_editor(index)) {
+        return false;
+    }
     static constexpr char kBegin[] = "BEGIN";
     static constexpr char kCommit[] = "COMMIT";
     static constexpr char kRollback[] = "ROLLBACK";

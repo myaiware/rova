@@ -280,7 +280,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         case kTagStop:
             return session.query_running(session.active());
         case kTagBegin:
-            return session.is_query_tab(session.active()) && !session.query_running(session.active()) &&
+            return session.has_editor(session.active()) && !session.query_running(session.active()) &&
                    !session.has_open_transaction(session.active());
         case kTagCommit:
             return !session.query_running(session.active()) && session.has_open_transaction(session.active()) &&
