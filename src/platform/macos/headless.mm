@@ -204,7 +204,15 @@ int run_snapshot(const Options& options) {
             fprintf(stderr, "rova: could not write %s\n", options.snapshot);
             return 1;
         }
-        printf("snapshot %s %ux%u footprint %.1f MB\n", options.snapshot, width, height, process_footprint_mb());
+        TableStore& store = session.active_tab().store;
+        printf("snapshot %s %ux%u footprint %.1f MB rows %llu\n", options.snapshot, width, height,
+               process_footprint_mb(), static_cast<unsigned long long>(store.row_count()));
+        // The image still shows the error, but scripts need the exit status to see a failed query.
+        if (store.load_state() == LoadState::Failed) {
+            const StrView message = store.status_message();
+            fprintf(stderr, "rova: %.*s\n", static_cast<int>(message.len), message.ptr);
+            return 1;
+        }
         return 0;
     }
 }
