@@ -1,6 +1,8 @@
 #include "core/arena.hpp"
+#include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "core/text.h"
+#include "db/catalog.hpp"
 #include "db/connection_url.hpp"
 #include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
@@ -1466,6 +1468,399 @@ static void test_sql_lexer() {
     }
 }
 
+// ---- schema browser ----
+
+// nullptr stands for SQL NULL.
+static bool fill_catalog(TableStore& t, const char* const (*rows)[kCatalogColumns], uint32_t count) {
+    if (!t.begin_materialized(kCatalogColumns)) {
+        return false;
+    }
+    for (uint32_t c = 0; c < kCatalogColumns; c++) {
+        t.set_column(c, StrView{"c", 1}, CellKind::Text, 8);
+    }
+    t.publish_schema();
+    for (uint32_t r = 0; r < count; r++) {
+        CellSlice* row = t.append_row();
+        if (row == nullptr) {
+            return false;
+        }
+        for (uint32_t c = 0; c < kCatalogColumns; c++) {
+            if (rows[r][c] == nullptr) {
+                row[c] = make_cell(0, 0, CellKind::Null);
+            } else if (!put_text(t, &row[c], rows[r][c], CellKind::Text)) {
+                return false;
+            }
+        }
+    }
+    t.publish_rows();
+    t.finish(LoadState::Done, StrView{"", 0});
+    return true;
+}
+
+static uint32_t visible_labels(const SchemaModel& m, char* out, size_t cap) {
+    size_t at = 0;
+    out[0] = '\0';
+    for (uint32_t row = 0; row < m.visible_count(); row++) {
+        const SchemaNode& n = m.node(m.visible_node(row));
+        const int w = std::snprintf(out + at, cap - at, "%s%u:%.*s", row == 0 ? "" : " ", n.depth,
+                                    static_cast<int>(n.label.len), n.label.ptr);
+        if (w < 0 || static_cast<size_t>(w) >= cap - at) {
+            break;
+        }
+        at += static_cast<size_t>(w);
+    }
+    return m.visible_count();
+}
+
+static uint32_t find_node(const SchemaModel& m, const char* label, SchemaNodeKind kind) {
+    for (uint32_t i = 0; i < m.node_count(); i++) {
+        if (m.node(i).kind == kind && eq(m.node(i).label, label)) {
+            return i;
+        }
+    }
+    return kNoNode;
+}
+
+static void test_schema_model() {
+    static const char* const rows[][kCatalogColumns] = {
+        {"cat b", "t", "table", "x", "integer", "0", nullptr},
+        {"cat_a", "Kunden \xC3\xA4", "table", "k", "integer", "1", "1"},
+        {"cat_a", "Kunden \xC3\xA4", "table", "na\"me", "varchar(20)", "0", nullptr},
+        {"cat_a", "mv", "matview", "one", "integer", "0", nullptr},
+        {"cat_a", "orders", "table", "id", "bigint", "1", "2"},
+        {"cat_a", "orders", "table", "line", "integer", "1", "1"},
+        {"cat_a", "v_orders", "view", "id", "bigint", "0", nullptr},
+        {"cat_a", "zero", "table", nullptr, nullptr, nullptr, nullptr},
+        {"cat_empty", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr},
+    };
+    TableStore store;
+    CHECK(fill_catalog(store, rows, sizeof rows / sizeof rows[0]));
+    SchemaModel m;
+    CHECK(m.build(store, false));
+    // 3 schemas, 3 groups, 6 objects, 7 columns.
+    CHECK(m.node_count() == 3 + 3 + 6 + 7);
+    CHECK(m.object_count() == 6 && m.match_count() == 6);
+
+    char text[1024];
+    // Schemas start expanded, groups collapsed because there are several schemas.
+    CHECK(visible_labels(m, text, sizeof text) == 6);
+    CHECK(std::strcmp(text, "0:cat b 1:Tables 0:cat_a 1:Tables 1:Views 0:cat_empty") == 0);
+
+    const uint32_t tables = m.visible_node(3);
+    CHECK(m.node(tables).kind == SchemaNodeKind::Tables && m.has_children(tables) && !m.expanded(tables));
+    m.set_expanded(tables, true);
+    visible_labels(m, text, sizeof text);
+    CHECK(std::strcmp(text, "0:cat b 1:Tables 0:cat_a 1:Tables 2:Kunden \xC3\xA4 2:orders 2:zero 1:Views 0:cat_empty") ==
+          0);
+    const uint32_t orders = find_node(m, "orders", SchemaNodeKind::Table);
+    CHECK(orders != kNoNode && m.row_of(orders) == 5);
+    CHECK(m.node(orders).subtree == 3 && m.node(orders).depth == 2 && m.child_count(orders) == 2);
+    CHECK(m.child_count(tables) == 3 && m.child_count(m.visible_node(2)) == 2 && m.child_count(kNoNode) == 0);
+    m.set_expanded(orders, true);
+    CHECK(m.visible_count() == 11);
+    const uint32_t id = m.visible_node(6);
+    const uint32_t line = m.visible_node(7);
+    CHECK(eq(m.node(id).label, "id") && eq(m.node(id).detail, "bigint") && m.node(id).pk_position == 2);
+    CHECK(m.node(id).not_null && m.node(line).pk_position == 1 && m.node(id).kind == SchemaNodeKind::Column);
+    CHECK(m.object_of(id) == orders && m.object_of(orders) == orders && m.object_of(tables) == kNoNode);
+    CHECK(eq(m.schema_of(id), "cat_a") && eq(m.schema_of(orders), "cat_a") && m.schema_of(m.visible_node(2)).len == 0);
+    const uint32_t zero = find_node(m, "zero", SchemaNodeKind::Table);
+    CHECK(zero != kNoNode && !m.has_children(zero));
+    const uint32_t name = find_node(m, "na\"me", SchemaNodeKind::Column);
+    CHECK(name != kNoNode && m.row_of(name) == kNoNode && !m.node(name).not_null && m.node(name).pk_position == 0);
+    CHECK(find_node(m, "mv", SchemaNodeKind::MatView) != kNoNode && find_node(m, "v_orders", SchemaNodeKind::View) != kNoNode);
+    // Collapsing a schema hides its subtree but keeps the expanded state below it.
+    const uint32_t cat_a = find_node(m, "cat_a", SchemaNodeKind::Schema);
+    m.set_expanded(cat_a, false);
+    CHECK(m.visible_count() == 4 && m.row_of(orders) == kNoNode);
+    m.set_expanded(cat_a, true);
+    CHECK(m.visible_count() == 11 && m.row_of(orders) == 5);
+    m.set_expanded(id, true);
+    CHECK(m.visible_count() == 11);
+
+    // The filter folds ASCII case, opens the way to each match and hides the rest.
+    m.set_filter(StrView{"OR", 2});
+    CHECK(m.match_count() == 2);
+    visible_labels(m, text, sizeof text);
+    CHECK(std::strcmp(text, "0:cat_a 1:Tables 2:orders 3:id 3:line 1:Views 2:v_orders") == 0);
+    CHECK(eq(m.filter(), "OR") && m.expanded(find_node(m, "cat_a", SchemaNodeKind::Schema)));
+    m.set_filter(StrView{"\xC3\xA4", 2});
+    visible_labels(m, text, sizeof text);
+    CHECK(std::strcmp(text, "0:cat_a 1:Tables 2:Kunden \xC3\xA4") == 0);
+    m.set_filter(StrView{"nothing", 7});
+    CHECK(m.visible_count() == 0 && m.match_count() == 0);
+    m.set_filter(StrView{"", 0});
+    CHECK(m.visible_count() == 11 && m.match_count() == 6);
+    char long_filter[kMaxSchemaFilter + 8];
+    std::memset(long_filter, 'a', sizeof long_filter);
+    long_filter[kMaxSchemaFilter - 1] = '\xC3';
+    long_filter[kMaxSchemaFilter] = '\xA4';
+    m.set_filter(StrView{long_filter, static_cast<uint32_t>(sizeof long_filter)});
+    CHECK(m.filter().len == kMaxSchemaFilter - 1);
+    m.set_filter(StrView{"", 0});
+
+    // Flat: no schema level, and the groups start open.
+    static const char* const lite[][kCatalogColumns] = {
+        {"main", "a", "table", "x", "INTEGER", "0", "1"},
+        {"main", "b", "view", "y", "", "0", nullptr},
+    };
+    TableStore flat_store;
+    CHECK(fill_catalog(flat_store, lite, 2));
+    SchemaModel flat;
+    CHECK(flat.build(flat_store, true));
+    visible_labels(flat, text, sizeof text);
+    CHECK(std::strcmp(text, "0:Tables 1:a 0:Views 1:b") == 0);
+    CHECK(flat.schema_of(find_node(flat, "a", SchemaNodeKind::Table)).len == 0);
+
+    // A single schema opens its groups too.
+    static const char* const one[][kCatalogColumns] = {
+        {"public", "t", "table", "x", "int", "1", "1"},
+    };
+    TableStore one_store;
+    CHECK(fill_catalog(one_store, one, 1));
+    SchemaModel single;
+    CHECK(single.build(one_store, false));
+    visible_labels(single, text, sizeof text);
+    CHECK(std::strcmp(text, "0:public 1:Tables 2:t") == 0);
+
+    // Not a finished catalog.
+    TableStore narrow;
+    CHECK(narrow.begin_materialized(3));
+    narrow.publish_schema();
+    narrow.finish(LoadState::Done, StrView{"", 0});
+    CHECK(!single.build(narrow, false) && single.empty() && single.visible_count() == 0);
+    TableStore empty;
+    CHECK(fill_catalog(empty, one, 0));
+    CHECK(single.build(empty, false) && single.empty() && single.visible_count() == 0);
+    m.clear();
+    CHECK(m.empty() && m.visible_count() == 0 && m.row_of(0) == kNoNode && m.object_of(0) == kNoNode);
+}
+
+static void test_catalog_sql() {
+    char out[64];
+    uint32_t len = 0;
+    CHECK(quote_identifier(SqlDialect::Postgres, StrView{"na\"me", 5}, out, sizeof out, &len));
+    CHECK(std::strcmp(out, "\"na\"\"me\"") == 0 && len == 8);
+    CHECK(quote_identifier(SqlDialect::Mysql, StrView{"na`me", 5}, out, sizeof out, &len));
+    CHECK(std::strcmp(out, "`na``me`") == 0 && len == 8);
+    CHECK(quote_identifier(SqlDialect::Sqlite, StrView{"", 0}, out, sizeof out, &len) && std::strcmp(out, "\"\"") == 0);
+    CHECK(!quote_identifier(SqlDialect::Postgres, StrView{"a\0b", 3}, out, sizeof out, &len));
+    // Exactly full: two quotes, the name and the NUL.
+    CHECK(quote_identifier(SqlDialect::Postgres, StrView{"abc", 3}, out, 6, &len) && len == 5);
+    CHECK(!quote_identifier(SqlDialect::Postgres, StrView{"abcd", 4}, out, 6, &len));
+    CHECK(!quote_identifier(SqlDialect::Postgres, StrView{"a\"", 2}, out, 5, &len));
+
+    char sql[128];
+    CHECK(select_all_sql(SqlDialect::Postgres, StrView{"cat b", 5}, StrView{"Kunden \xC3\xA4", 9}, sql, sizeof sql, &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM \"cat b\".\"Kunden \xC3\xA4\"") == 0 && len == std::strlen(sql));
+    CHECK(select_all_sql(SqlDialect::Mysql, StrView{"db", 2}, StrView{"t`1", 3}, sql, sizeof sql, &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM `db`.`t``1`") == 0);
+    CHECK(select_all_sql(SqlDialect::Sqlite, StrView{"", 0}, StrView{"orders", 6}, sql, sizeof sql, &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM \"orders\"") == 0);
+    CHECK(!select_all_sql(SqlDialect::Sqlite, StrView{"", 0}, StrView{"orders", 6}, sql, 20, &len));
+    CHECK(!select_all_sql(SqlDialect::Postgres, StrView{"schema", 6}, StrView{"t", 1}, sql, 24, &len));
+    CHECK(select_all_sql(SqlDialect::Postgres, StrView{"schema", 6}, StrView{"t", 1}, sql, 27, &len) && len == 26);
+}
+
+template <class Make>
+static bool load_catalog(CatalogLoader& loader, Make start, SchemaModel& model, bool flat) {
+    if (!start()) {
+        std::fprintf(stderr, "catalog: %.*s\n", static_cast<int>(loader.error().len), loader.error().ptr);
+        return false;
+    }
+    if (!wait_done(loader, 30000) || loader.state() != LoadState::Done) {
+        std::fprintf(stderr, "catalog: %.*s\n", static_cast<int>(loader.error().len), loader.error().ptr);
+        return false;
+    }
+    return model.build(loader.store(), flat);
+}
+
+static void test_catalog_sqlite() {
+    const char* tmp = std::getenv("TMPDIR");
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/rova_catalog_test_%d.db", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp",
+                  static_cast<int>(getpid()));
+    unlink(path);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE orders (id INTEGER, line INT, note TEXT NOT NULL, PRIMARY KEY (line, id))");
+    exec_ok(db, "CREATE TABLE \"Kunden \xC3\xA4\" (k INTEGER PRIMARY KEY, \"na\"\"me\" VARCHAR(20))");
+    exec_ok(db, "CREATE VIEW v_orders AS SELECT id, note FROM orders");
+    exec_ok(db, "CREATE INDEX orders_note ON orders(note)");
+    exec_ok(db, "CREATE TABLE Zeta (z INT)");
+    sqlite3_close(db);
+
+    CatalogLoader loader;
+    SchemaModel m;
+    CHECK(load_catalog(loader, [&] { return loader.load_sqlite(path); }, m, true));
+    char text[512];
+    visible_labels(m, text, sizeof text);
+    CHECK(std::strcmp(text, "0:Tables 1:Kunden \xC3\xA4 1:orders 1:Zeta 0:Views 1:v_orders") == 0);
+    // The same order as the table list of the database tab, which ⌘] steps through.
+    SqliteSource source;
+    CHECK(source.open(path) && source.table_count() == 4);
+    if (source.table_count() == 4) {
+        CHECK(eq(source.table_name(0), "Kunden \xC3\xA4") && eq(source.table_name(1), "orders"));
+        CHECK(eq(source.table_name(2), "v_orders") && eq(source.table_name(3), "Zeta"));
+    }
+    source.close();
+    const uint32_t orders = find_node(m, "orders", SchemaNodeKind::Table);
+    CHECK(orders != kNoNode && m.node(orders).subtree == 4);
+    if (orders != kNoNode) {
+        const SchemaNode& id = m.node(orders + 1);
+        const SchemaNode& line = m.node(orders + 2);
+        const SchemaNode& note = m.node(orders + 3);
+        CHECK(eq(id.label, "id") && id.pk_position == 2 && eq(id.detail, "INTEGER"));
+        CHECK(eq(line.label, "line") && line.pk_position == 1 && eq(note.label, "note") && note.not_null);
+    }
+    CHECK(find_node(m, "na\"me", SchemaNodeKind::Column) != kNoNode);
+    char sql[128];
+    uint32_t len = 0;
+    CHECK(select_all_sql(loader.dialect(), m.schema_of(orders), m.node(orders).label, sql, sizeof sql, &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM \"orders\"") == 0);
+
+    // A reload replaces the rows; the model must be cleared first because it points into them.
+    m.clear();
+    CHECK(load_catalog(loader, [&] { return loader.load_sqlite(path); }, m, true) && m.object_count() == 4);
+    m.clear();
+    loader.close();
+    CHECK(loader.state() == LoadState::Idle && loader.store().row_count() == 0);
+    CHECK(!loader.load_sqlite("/nonexistent/rova.db") && loader.error().len > 0);
+    unlink(path);
+
+    // A broken view and a virtual table of an unknown module fail the catalog query; the retry lists them without
+    // columns and keeps the columns of the tables.
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    CHECK(sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 0, nullptr) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE a (x INTEGER PRIMARY KEY, y TEXT); CREATE TABLE gone (z); "
+                "CREATE VIEW broken AS SELECT z FROM gone; DROP TABLE gone; PRAGMA writable_schema = ON; "
+                "INSERT INTO sqlite_master VALUES ('table', 'vt', 'vt', 0, 'CREATE VIRTUAL TABLE vt USING rova_nope(c)')");
+    sqlite3_close(db);
+    CHECK(!load_catalog(loader, [&] { return loader.load_sqlite(path); }, m, true) &&
+          loader.state() == LoadState::Failed);
+    CHECK(loader.retry_without_view_columns() && wait_done(loader, 30000) && loader.state() == LoadState::Done);
+    CHECK(m.build(loader.store(), true));
+    visible_labels(m, text, sizeof text);
+    CHECK(std::strcmp(text, "0:Tables 1:a 1:vt 0:Views 1:broken") == 0);
+    CHECK(m.child_count(find_node(m, "a", SchemaNodeKind::Table)) == 2);
+    CHECK(m.child_count(find_node(m, "vt", SchemaNodeKind::Table)) == 0);
+    CHECK(m.child_count(find_node(m, "broken", SchemaNodeKind::View)) == 0);
+    CHECK(!loader.retry_without_view_columns());
+    m.clear();
+    loader.close();
+    unlink(path);
+}
+
+static void test_catalog_pg() {
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (!PgSession::available() || conninfo == nullptr || *conninfo == '\0') {
+        std::printf("pg catalog: skipped\n");
+        return;
+    }
+    char schema[64];
+    std::snprintf(schema, sizeof schema, "rova_catalog_%d", static_cast<int>(getpid()));
+    char sql[512];
+    PgSession s;
+    TableStore store;
+    CHECK(s.open(conninfo));
+    auto run = [&](const char* format) {
+        std::snprintf(sql, sizeof sql, format, schema, schema, schema);
+        return session_run(s, sql, &store) && store.load_state() == LoadState::Done;
+    };
+    CHECK(run("DROP SCHEMA IF EXISTS %s CASCADE"));
+    CHECK(run("CREATE SCHEMA %s"));
+    CHECK(run("CREATE TABLE %s.orders (id bigint, line int, note text NOT NULL, PRIMARY KEY (line, id))"));
+    CHECK(run("CREATE VIEW %s.v_orders AS SELECT id FROM %s.orders"));
+    CHECK(run("CREATE MATERIALIZED VIEW %s.mv AS SELECT 1 AS one"));
+    CHECK(run("CREATE TABLE %s.parted (id int, d date) PARTITION BY RANGE (d)"));
+    CHECK(run("CREATE TABLE %s.parted_2026 PARTITION OF %s.parted FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"));
+    CHECK(run("CREATE TABLE %s.\"Kunden \xC3\xA4\" ()"));
+
+    CatalogLoader loader;
+    SchemaModel m;
+    CHECK(load_catalog(loader, [&] { return loader.load_postgres(conninfo); }, m, false));
+    const uint32_t node = find_node(m, schema, SchemaNodeKind::Schema);
+    CHECK(node != kNoNode && find_node(m, "information_schema", SchemaNodeKind::Schema) == kNoNode);
+    CHECK(find_node(m, "pg_catalog", SchemaNodeKind::Schema) == kNoNode);
+    if (node != kNoNode) {
+        m.set_filter(StrView{"", 0});
+        // Children of the schema, in pre-order: Tables (Kunden, orders, parted), Views (mv, v_orders).
+        const SchemaNode& tables = m.node(node + 1);
+        CHECK(tables.kind == SchemaNodeKind::Tables && eq(m.node(node + 2).label, "Kunden \xC3\xA4"));
+        CHECK(m.node(node + 2).subtree == 1);
+        CHECK(eq(m.node(node + 3).label, "orders") && m.node(node + 3).subtree == 4);
+        CHECK(eq(m.node(node + 4).label, "id") && m.node(node + 4).pk_position == 2 && eq(m.node(node + 4).detail, "bigint"));
+        CHECK(eq(m.node(node + 5).label, "line") && m.node(node + 5).pk_position == 1 && m.node(node + 5).not_null);
+        CHECK(eq(m.node(node + 6).label, "note") && m.node(node + 6).pk_position == 0 && m.node(node + 6).not_null);
+        CHECK(eq(m.node(node + 7).label, "parted") && find_node(m, "parted_2026", SchemaNodeKind::Table) == kNoNode);
+        const uint32_t views = node + 1 + tables.subtree;
+        CHECK(m.node(views).kind == SchemaNodeKind::Views);
+        CHECK(m.node(views + 1).kind == SchemaNodeKind::MatView && eq(m.node(views + 1).label, "mv"));
+        CHECK(m.node(views + 3).kind == SchemaNodeKind::View && eq(m.node(views + 3).label, "v_orders"));
+        CHECK(eq(m.schema_of(node + 4), schema));
+        char select[256];
+        uint32_t len = 0;
+        CHECK(select_all_sql(loader.dialect(), m.schema_of(node + 3), m.node(node + 3).label, select, sizeof select, &len));
+        TableStore rows;
+        CHECK(session_run(s, select, &rows) && rows.load_state() == LoadState::Done && rows.column_count() == 3);
+    }
+    m.clear();
+    loader.close();
+    CHECK(run("DROP SCHEMA %s CASCADE"));
+    s.close();
+}
+
+static void test_catalog_mysql() {
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!MysqlSession::available() || url == nullptr || *url == '\0') {
+        std::printf("mysql catalog: skipped\n");
+        return;
+    }
+    char db[64];
+    std::snprintf(db, sizeof db, "rova_catalog_%d", static_cast<int>(getpid()));
+    char sql[512];
+    MysqlSession s;
+    TableStore store;
+    CHECK(s.open(url));
+    auto run = [&](const char* format) {
+        std::snprintf(sql, sizeof sql, format, db, db, db);
+        return session_run(s, sql, &store) && store.load_state() == LoadState::Done;
+    };
+    CHECK(run("DROP DATABASE IF EXISTS %s"));
+    CHECK(run("CREATE DATABASE %s"));
+    CHECK(run("CREATE TABLE %s.orders (id bigint, line int, note text NOT NULL, PRIMARY KEY (line, id))"));
+    CHECK(run("CREATE TABLE %s.`na``me \xC3\xA4` (k int PRIMARY KEY)"));
+    CHECK(run("CREATE VIEW %s.v_orders AS SELECT id FROM %s.orders"));
+    // A view whose table is gone only warns in information_schema, so it shows without columns.
+    CHECK(run("CREATE TABLE %s.gone (z int)"));
+    CHECK(run("CREATE VIEW %s.broken AS SELECT z FROM %s.gone"));
+    CHECK(run("DROP TABLE %s.gone"));
+
+    CatalogLoader loader;
+    SchemaModel m;
+    CHECK(load_catalog(loader, [&] { return loader.load_mysql(url); }, m, false));
+    const uint32_t node = find_node(m, db, SchemaNodeKind::Schema);
+    CHECK(node != kNoNode && find_node(m, "mysql", SchemaNodeKind::Schema) == kNoNode);
+    CHECK(find_node(m, "information_schema", SchemaNodeKind::Schema) == kNoNode);
+    if (node != kNoNode) {
+        CHECK(m.node(node + 1).kind == SchemaNodeKind::Tables && eq(m.node(node + 2).label, "na`me \xC3\xA4"));
+        CHECK(eq(m.node(node + 4).label, "orders") && m.node(node + 4).subtree == 4);
+        CHECK(eq(m.node(node + 5).label, "id") && m.node(node + 5).pk_position == 2 && eq(m.node(node + 5).detail, "bigint"));
+        CHECK(m.node(node + 6).pk_position == 1 && m.node(node + 7).not_null && m.node(node + 7).pk_position == 0);
+        CHECK(m.node(node + 8).kind == SchemaNodeKind::Views && eq(m.node(node + 9).label, "broken"));
+        CHECK(m.node(node + 9).subtree == 1 && eq(m.node(node + 10).label, "v_orders") && m.node(node + 10).subtree == 2);
+        char select[256];
+        uint32_t len = 0;
+        CHECK(select_all_sql(loader.dialect(), m.schema_of(node + 2), m.node(node + 2).label, select, sizeof select, &len));
+        TableStore rows;
+        CHECK(session_run(s, select, &rows) && rows.load_state() == LoadState::Done && rows.column_count() == 1);
+    }
+    m.clear();
+    loader.close();
+    CHECK(run("DROP DATABASE %s"));
+    s.close();
+}
+
 int main() {
     // A connection that falls back to the client's default socket must never reach a developer's own server.
     setenv("MYSQL_UNIX_PORT", "/nonexistent/rova-core-tests.sock", 1);
@@ -1485,6 +1880,11 @@ int main() {
     test_mysql_cancel_during_connect();
     test_mysql();
     test_mysql_session();
+    test_schema_model();
+    test_catalog_sql();
+    test_catalog_sqlite();
+    test_catalog_pg();
+    test_catalog_mysql();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
