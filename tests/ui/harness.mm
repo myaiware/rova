@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "app_state.hpp"
+#include "frame.hpp"
 #include "render/hud.hpp"
 
 typedef BOOL (^Step)(void);
@@ -279,6 +280,41 @@ static void shoot(NSWindow* window, NSString* name) {
         writeToFile:[gDir stringByAppendingPathComponent:[name stringByAppendingString:@"-layers.png"]] atomically:YES];
     CGImageRelease(image);
     CGContextRelease(context);
+
+    // The frame Metal draws, which the renders above leave out, with the layer tree over it.
+    rova::App& a = rova::app();
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                    width:width
+                                                                                   height:height
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> texture = [a.metal.device newTextureWithDescriptor:desc];
+    rova::GridFrameInfo info{};
+    a.session.refresh();
+    if (texture && rova::render_grid_frame(a.renderer, a.session, texture, nil, (uint32_t)width, (uint32_t)height, true,
+                                           &info)) {
+        NSMutableData* pixels = [NSMutableData dataWithLength:width * height * 4];
+        [texture getBytes:pixels.mutableBytes bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height)
+              mipmapLevel:0];
+        CGContextRef frame = CGBitmapContextCreate(pixels.mutableBytes, width, height, 8, width * 4, space,
+                                                   (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGContextScaleCTM(frame, scale, scale);
+        if (view.layer.geometryFlipped || view.isFlipped) {
+            CGContextTranslateCTM(frame, 0, view.bounds.size.height);
+            CGContextScaleCTM(frame, 1, -1);
+        }
+        [view.layer renderInContext:frame];
+        CGImageRef composed = CGBitmapContextCreateImage(frame);
+        [[[[NSBitmapImageRep alloc] initWithCGImage:composed] representationUsingType:NSBitmapImageFileTypePNG
+                                                                           properties:@{}]
+            writeToFile:[gDir stringByAppendingPathComponent:[name stringByAppendingString:@"-frame.png"]]
+             atomically:YES];
+        CGImageRelease(composed);
+        CGContextRelease(frame);
+    } else {
+        say(@"shot %@: no frame", name);
+    }
     CGColorSpaceRelease(space);
     say(@"shot %@ window %ld", name, (long)window.windowNumber);
 }
@@ -1338,6 +1374,8 @@ static uint32_t activeQueryNumber(void) {
 static Step waitTabClosed(NSString* what) {
     return ^BOOL {
         rova::Session& session = rova::app().session;
+        // refresh() closes the tab once the commit went through, which a display link tick does in the app.
+        session.refresh();
         BOOL gone = YES;
         for (uint32_t i = rova::kFirstQueryTab; i < rova::kTabCount; i++) {
             if (session.is_query_tab(i) && session.query_number(i) == [gVars[@"tx tab"] unsignedIntValue]) {
@@ -1458,6 +1496,8 @@ static void addQuery(void) {
     add(@"editor", waitEditor(@"New Query shows a focused editor"));
     add(@"hint", ^BOOL {
         rova::Session& session = rova::app().session;
+        // The hint replaces the grid once refresh() built the text, which a display link tick does in the app.
+        session.refresh();
         expect(session.is_query_tab(session.active()) && session.visible_tab_count() == 3 && !session.shows_grid(),
                @"the query tab is the third tab and shows the run hint");
         expect(menuEnabled(@"File", @"Close Query"), @"⌘W closes the query tab");
@@ -1618,11 +1658,11 @@ static Step answerQuit(NSString* message, NSString* info, NSArray<NSString*>* bu
         }
         gWait = 0;
         BOOL ok = alert && showsText(alert.contentView, message) && showsText(alert.contentView, info);
-        for (NSString* title in @[ @"Commit and Quit", @"Roll Back and Quit", @"Cancel" ]) {
+        for (NSString* title in @[ @"Commit and Quit", @"Roll Back and Quit", @"Discard and Quit", @"Cancel" ]) {
             ok = ok && (buttonTitled(alert.contentView, title) != nil) == [buttons containsObject:title];
         }
         expect(ok, what);
-        if ([answer isEqualToString:@"Commit and Quit"]) {
+        if ([answer isEqualToString:@"Commit and Quit"] || [answer isEqualToString:@"Discard and Quit"]) {
             gVars[@"quit armed"] = @YES;
         }
         [buttonTitled(alert.contentView, answer) performClick:nil];
@@ -1841,6 +1881,32 @@ static NSEvent* mouseAt(NSEventType type, NSPoint point, NSInteger clicks) {
                               pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
 }
 
+// Builds a frame offscreen, so the sidebar and the tab bar hit test what the session shows now even when the
+// window gets no display link ticks (behind another app, or on a display that sleeps).
+static void drawOffscreen(void) {
+    static id<MTLTexture> texture;
+    rova::App& a = rova::app();
+    NSView* view = gridView();
+    const CGFloat scale = mainWindow().backingScaleFactor > 0 ? mainWindow().backingScaleFactor : 2;
+    const NSUInteger width = (NSUInteger)(view.bounds.size.width * scale);
+    const NSUInteger height = (NSUInteger)(view.bounds.size.height * scale);
+    if (!texture || texture.width != width || texture.height != height) {
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:width
+                                                                                       height:height
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModePrivate;
+        texture = [a.metal.device newTextureWithDescriptor:desc];
+    }
+    a.session.refresh();
+    rova::GridFrameInfo info{};
+    if (!texture || !rova::render_grid_frame(a.renderer, a.session, texture, nil, (uint32_t)width, (uint32_t)height,
+                                             true, &info)) {
+        say(@"no offscreen frame");
+    }
+}
+
 // A point on the row of a node, on its disclosure triangle or its label; NO until a frame drew the row, since the
 // sidebar finds triangles in what it drew last.
 static BOOL nodePoint(uint32_t node, BOOL disclosure, NSPoint* point) {
@@ -1880,6 +1946,9 @@ static Step clickNode(NodeFinder which, BOOL disclosure, NSInteger clicks, NSStr
             }
         }
         NSPoint point;
+        if (!nodePoint(node, disclosure, &point)) {
+            drawOffscreen();
+        }
         if (!nodePoint(node, disclosure, &point)) {
             if (!ticks(20)) {
                 return NO;
@@ -2010,6 +2079,10 @@ static Step dragSidebar(CGFloat dx) {
                                          layout.sidebar_splitter.y + layout.sidebar_splitter.h / 2);
         if (session.chrome_view().hit_test(static_cast<float>(grab.x), static_cast<float>(grab.y)).kind !=
             rova::ChromeHitKind::SidebarSplitter) {
+            drawOffscreen();
+        }
+        if (session.chrome_view().hit_test(static_cast<float>(grab.x), static_cast<float>(grab.y)).kind !=
+            rova::ChromeHitKind::SidebarSplitter) {
             if (!ticks(20)) {
                 return NO;
             }
@@ -2050,6 +2123,178 @@ static NSString* mysqlUrlWithDatabase(NSString* url, NSString* database) {
     components.percentEncodedPath =
         [@"/" stringByAppendingString:[database stringByAddingPercentEncodingWithAllowedCharacters:allowed]];
     return components.string;
+}
+
+static NSTextField* cellField(void) {
+    for (NSView* view in gridView().subviews) {
+        if ([view.identifier isEqualToString:@"table.cell"] && [view isKindOfClass:[NSTextField class]]) {
+            return (NSTextField*)view;
+        }
+    }
+    return nil;
+}
+
+static BOOL cellPoint(uint64_t row, uint32_t col, NSPoint* point) {
+    rova::Session& session = rova::app().session;
+    rova::RectPt r{};
+    if (!session.active_grid().cell_rect(row, col, &r)) {
+        return NO;
+    }
+    const rova::WorkspaceLayout layout = session.layout();
+    *point = NSMakePoint(layout.results.x + r.x + r.w / 2, layout.results.y + r.y + r.h / 2);
+    return YES;
+}
+
+// Clicks a cell like the mouse, which also gives the grid the keyboard.
+static BOOL clickCell(uint64_t row, uint32_t col, NSInteger clicks) {
+    NSPoint point;
+    if (!cellPoint(row, col, &point)) {
+        say(@"no cell %llu,%u on screen", (unsigned long long)row, col);
+        return NO;
+    }
+    for (NSInteger click = 1; click <= clicks; click++) {
+        [gridView() mouseDown:mouseAt(NSEventTypeLeftMouseDown, point, click)];
+        [gridView() mouseUp:mouseAt(NSEventTypeLeftMouseUp, point, click)];
+    }
+    return YES;
+}
+
+// The menu a right click on a cell shows, which also moves the cursor there.
+static NSMenu* cellMenu(uint64_t row, uint32_t col) {
+    NSPoint point;
+    if (!cellPoint(row, col, &point)) {
+        return nil;
+    }
+    return [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
+}
+
+static NSArray<NSString*>* menuTitles(NSMenu* menu) {
+    return menu ? [menu.itemArray valueForKey:@"title"] : @[];
+}
+
+static BOOL chooseInCellMenu(uint64_t row, uint32_t col, NSString* title) {
+    NSMenu* menu = cellMenu(row, col);
+    const NSInteger index = menu ? [menu indexOfItemWithTitle:title] : -1;
+    if (index < 0) {
+        say(@"no %@ in the menu of cell %llu,%u: %@", title, (unsigned long long)row, col,
+            [menuTitles(menu) componentsJoinedByString:@", "]);
+        return NO;
+    }
+    [menu performActionForItemAtIndex:index];
+    return YES;
+}
+
+// Opens the field over a cell the way Return does, types text and ends with a command of the field editor.
+static BOOL typeInCell(uint64_t row, uint32_t col, NSString* text, SEL command) {
+    rova::app().session.active_grid().set_cursor(row, col);
+    const BOOL began = ((BOOL (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("beginCellEdit"));
+    NSTextView* editor = (NSTextView*)cellField().currentEditor;
+    if (!began || !editor) {
+        say(@"no field over cell %llu,%u (%@)", (unsigned long long)row, col, workspaceStatus());
+        return NO;
+    }
+    [editor selectAll:nil];
+    if (text.length > 0) {
+        [editor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+    } else {
+        [editor deleteBackward:nil];
+    }
+    [editor doCommandBySelector:command];
+    return YES;
+}
+
+// The rows of the active tab as fields joined by colons, NULL for a NULL cell.
+static NSString* activeRows(void) {
+    rova::TableStore& store = rova::app().session.active_tab().store;
+    NSMutableArray<NSString*>* rows = [NSMutableArray array];
+    for (uint64_t r = 0; r < store.row_count(); r++) {
+        NSMutableArray<NSString*>* cells = [NSMutableArray array];
+        for (uint32_t c = 0; c < store.column_count(); c++) {
+            const rova::Cell cell = store.cell(r, c);
+            [cells addObject:cell.kind == rova::CellKind::Null ? @"NULL" : viewText(cell.text)];
+        }
+        [rows addObject:[cells componentsJoinedByString:@":"]];
+    }
+    return [rows componentsJoinedByString:@","];
+}
+
+// The same for a query of the file, read on a connection of its own.
+static NSString* fileRows(NSString* path, NSString* sql) {
+    sqlite3* db = nullptr;
+    NSMutableArray<NSString*>* rows = [NSMutableArray array];
+    if (sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 2000);
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                NSMutableArray<NSString*>* cells = [NSMutableArray array];
+                for (int c = 0; c < sqlite3_column_count(stmt); c++) {
+                    const char* text = (const char*)sqlite3_column_text(stmt, c);
+                    [cells addObject:sqlite3_column_type(stmt, c) == SQLITE_NULL ? @"NULL" : @(text ?: "")];
+                }
+                [rows addObject:[cells componentsJoinedByString:@":"]];
+            }
+        } else {
+            say(@"sqlite: %s", sqlite3_errmsg(db));
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return [rows componentsJoinedByString:@","];
+}
+
+// Waits about 2 s for an apply and the load after it, then checks the rows of the tab and, with a path, of the file.
+static Step waitApplied(NSString* path, NSString* sql, NSString* rows, NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const uint32_t active = session.active();
+        const BOOL done = !session.applying_edits(active) && !session.query_running(active) &&
+                          session.active_tab().store.load_state() == rova::LoadState::Done &&
+                          session.pending_edits(active) == 0;
+        NSString* file = path ? fileRows(path, sql) : rows;
+        const BOOL match = done && [activeRows() isEqualToString:rows] && [file isEqualToString:rows];
+        if (!match && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(match, [NSString stringWithFormat:@"%@ (tab %@, file %@; %@)", what, activeRows(), file, workspaceStatus()]);
+        return YES;
+    };
+}
+
+// Waits about 2 s for an apply that fails, then checks the note it leaves and that its edits wait on.
+static Step waitApplyFailed(NSString* note, uint32_t pending, NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const uint32_t active = session.active();
+        const BOOL done = !session.applying_edits(active) && !session.query_running(active);
+        const BOOL match = done && [workspaceStatus() containsString:note] && session.pending_edits(active) == pending;
+        if (!match && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(match, [NSString stringWithFormat:@"%@ (%@)", what, workspaceStatus()]);
+        return YES;
+    };
+}
+
+// Waits about 2 s for the discard question on the main window, checks it and answers with the button identifier.
+static Step answerDiscard(NSString* message, NSString* discardTitle, NSString* button, NSString* what) {
+    return ^BOOL {
+        NSWindow* sheet = sheetNamed(@"edits.alert");
+        if (!sheet && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        NSButton* discard = control(@"edits.discard");
+        expect(sheet && showsText(sheet.contentView, message) && [discard.title isEqualToString:discardTitle] &&
+                   control(@"edits.cancel"),
+               what);
+        click(button);
+        return YES;
+    };
 }
 
 // A query tab creates a schema with a space in its name; the sidebar shows it, a double click runs SELECT * on its
@@ -2138,6 +2383,15 @@ static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
     add([name stringByAppendingString:@" double click"], clickNode(people, NO, 2, @"the people row"));
     add([name stringByAppendingString:@" opened"],
         waitTableTab(@"people", @"id", 2, [name stringByAppendingString:@" double click opens the table in its tab"]));
+    add([name stringByAppendingString:@" edit"], ^BOOL {
+        expect(typeInCell(1, 1, @"Mai", @selector(insertNewline:)),
+               [name stringByAppendingString:@" takes an edit in a table tab"]);
+        expect(menuAction(@"Query", @"Apply Changes"), @"Query > Apply Changes is enabled");
+        return YES;
+    });
+    add([name stringByAppendingString:@" applied"],
+        waitApplied(nil, nil, @"1:Lan,2:Mai",
+                    [name stringByAppendingString:@" applies it to the table of the schema with a space"]));
     add([name stringByAppendingString:@" select"], ^BOOL {
         rova::Session& session = rova::app().session;
         expect([workspaceStatus() containsString:@" › people"],
@@ -2592,9 +2846,11 @@ static void addTable(void) {
         }
         NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
         NSArray<NSString*>* titles = [menu.itemArray valueForKey:@"title"];
-        expect([titles isEqualToArray:@[ @"Copy", @"Copy Row", @"Copy Row as INSERT" ]] && grid.cursor_row() == 1 &&
-                   grid.cursor_col() == 1,
-               [@"a right click on a cell selects it and offers to copy: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        expect([titles isEqualToArray:@[ @"Copy", @"Copy Row", @"Copy Row as INSERT", @"", @"Edit Cell",
+                                         @"Set to Empty String", @"Set to NULL" ]] &&
+                   grid.cursor_row() == 1 && grid.cursor_col() == 1,
+               [@"a right click on a cell selects it and offers to copy and edit: "
+                   stringByAppendingString:[titles componentsJoinedByString:@", "]]);
         return YES;
     });
     add(@"open notes", clickNode(tableNamed(@"notes"), NO, 2, @"the notes row"));
@@ -2667,6 +2923,292 @@ static void addTable(void) {
         expect(session.visible_tab_count() == 2 && !session.is_table_tab(session.active()) && filterField().hidden,
                @"Close Tab closes the table tab and its filter field");
         return menuAction(@"File", @"Close Database");
+    });
+}
+
+static NSString* const kPeopleRows = @"SELECT * FROM people ORDER BY id";
+
+// Chooses a menu item once, failing the check instead of retrying the step when it is disabled.
+static BOOL choose(NSString* menuTitle, NSString* itemTitle) {
+    expect(menuAction(menuTitle, itemTitle), [NSString stringWithFormat:@"%@ > %@ is enabled", menuTitle, itemTitle]);
+    return YES;
+}
+
+// Cell edits in table tabs on a copy of the SQLite file: the field over a cell, the context menu, the question
+// before a new result, Apply Changes and its failures, objects that take no edits, and the quit question.
+static void addEdit(void) {
+    NSString* path = [gDir stringByAppendingPathComponent:@"edit.db"];
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification*) {
+                                                      expect(gVars[@"quit armed"] != nil,
+                                                             @"Rova quits only after Discard and Quit");
+                                                      NSString* rows = fileRows(path, kPeopleRows);
+                                                      expect([rows isEqualToString:@"3:NULL:Huế,20:Nam:"],
+                                                             [@"quitting wrote no pending edit: "
+                                                                 stringByAppendingString:rows]);
+                                                      say(@"DONE failures=%d skipped=%d", gFailures, gSkipped);
+                                                      exit(gFailures ? 1 : 0);
+                                                  }];
+    add(@"open sqlite", ^BOOL {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        expect([[NSFileManager defaultManager] copyItemAtPath:@(getenv("ROVA_UI_SQLITE") ?: "") toPath:path error:nil],
+               @"a copy of the SQLite file");
+        expect(execSqlite(path, "CREATE VIEW grown AS SELECT id, name FROM people;"
+                                "CREATE TABLE tags (label TEXT); INSERT INTO tags VALUES ('t');"
+                                "CREATE TABLE pairs (a INTEGER, b TEXT, note TEXT, PRIMARY KEY (a, b));"
+                                "INSERT INTO pairs VALUES (1, 'x', 'one'), (1, 'y', 'two');"
+                                "CREATE TABLE files (id INTEGER PRIMARY KEY, data BLOB);"
+                                "INSERT INTO files VALUES (1, X'00FF');"),
+               @"a view and tables without a key, with two key columns and with a blob");
+        expect(rova::app().session.open_sqlite(path.fileSystemRepresentation, nullptr), @"the SQLite file opens");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return YES;
+    });
+    add(@"catalog", waitCatalog(@"the sidebar reads the objects"));
+    add(@"open people", clickNode(tableNamed(@"people"), NO, 2, @"the people row"));
+    add(@"people", waitTableTab(@"people", @"id", 3, @"people opens in a table tab"));
+    add(@"return", ^BOOL {
+        NSMenuItem* apply = [[NSApp.mainMenu itemWithTitle:@"Query"].submenu itemWithTitle:@"Apply Changes"];
+        expect([apply.keyEquivalent isEqualToString:@"s"] && apply.keyEquivalentModifierMask == NSEventModifierFlagCommand &&
+                   !menuEnabled(@"Query", @"Apply Changes") && !menuEnabled(@"Query", @"Discard Changes"),
+               @"Apply Changes is ⌘S, and both commands wait for an edit");
+        rova::Session& session = rova::app().session;
+        expect(clickCell(0, 2, 1) && !session.sidebar_focused() && session.active_grid().cursor_row() == 0 &&
+                   session.active_grid().cursor_col() == 2,
+               @"a click on a cell gives the grid the keyboard");
+        pressKey('\r', 36, @selector(insertNewline:));
+        return YES;
+    });
+    add(@"field", ^BOOL {
+        NSTextField* field = cellField();
+        if ((!field || field.hidden || !field.currentEditor) && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        rova::Session& session = rova::app().session;
+        rova::RectPt r{};
+        const BOOL shown = session.active_grid().cell_rect(0, 2, &r);
+        const rova::WorkspaceLayout layout = session.layout();
+        expect(shown && field && !field.hidden && field.currentEditor != nil &&
+                   [field.stringValue isEqualToString:@"Hà Nội"] &&
+                   NSEqualRects(field.frame, NSMakeRect(layout.results.x + r.x, layout.results.y + r.y, r.w, r.h)),
+               [NSString stringWithFormat:@"Return opens a field over the cell with its text (%@)", field.stringValue]);
+        shoot(mainWindow(), @"40_edit_field");
+        NSTextView* editor = (NSTextView*)field.currentEditor;
+        [editor selectAll:nil];
+        [editor insertText:@"Huế Mới" replacementRange:NSMakeRange(NSNotFound, 0)];
+        [editor doCommandBySelector:@selector(insertNewline:)];
+        return YES;
+    });
+    add(@"pending", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t active = session.active();
+        expect(cellField().hidden && mainWindow().firstResponder == gridView(),
+               @"Return ends the edit and gives the keyboard back to the grid");
+        expect(session.pending_edits(active) == 1 && session.cell_edited(active, 0, 2) &&
+                   [activeRows() isEqualToString:@"1:Lan:Hà Nội,2:Minh:Đà Nẵng,3:Chi:Huế"],
+               @"the edit waits and the rows keep the stored value");
+        expect([workspaceStatus() containsString:@"1 change, ⌘S applies"],
+               [@"the status counts the change: " stringByAppendingString:workspaceStatus()]);
+        expect([fileRows(path, kPeopleRows) isEqualToString:@"1:Lan:Hà Nội,2:Minh:Đà Nẵng,3:Chi:Huế"],
+               @"nothing is written yet");
+        expect(menuEnabled(@"Query", @"Apply Changes") && menuEnabled(@"Query", @"Discard Changes"),
+               @"an edit enables Apply Changes and Discard Changes");
+        expect([gridCopy(0) isEqualToString:@"Huế Mới"] && [gridCopy(1) isEqualToString:@"1\tLan\tHuế Mới"] &&
+                   [gridCopy(2) isEqualToString:@"INSERT INTO \"people\" (\"id\", \"name\", \"city\") VALUES (1, 'Lan', 'Huế Mới');"],
+               [@"the copies take the values shown: " stringByAppendingString:gridCopy(2) ?: @"nil"]);
+        shoot(mainWindow(), @"41_edit_pending");
+        return YES;
+    });
+    add(@"esc", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(typeInCell(1, 1, @"Nam", @selector(cancelOperation:)) && cellField().hidden &&
+                   session.pending_edits(session.active()) == 1 && !session.cell_edited(session.active(), 1, 1),
+               @"Esc closes the field and drops what was typed");
+        return YES;
+    });
+    add(@"tab", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t active = session.active();
+        expect(typeInCell(1, 1, @"Nam", @selector(insertTab:)), @"Tab in the field");
+        NSTextField* field = cellField();
+        expect(session.cell_edited(active, 1, 1) && !field.hidden && field.currentEditor != nil &&
+                   [field.stringValue isEqualToString:@"Đà Nẵng"] && session.active_grid().cursor_col() == 2,
+               @"Tab keeps the edit and opens the next cell");
+        [field.currentEditor doCommandBySelector:@selector(cancelOperation:)];
+        expect(session.pending_edits(active) == 2, @"Esc there keeps the edit before it");
+        return YES;
+    });
+    add(@"menu", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t active = session.active();
+        NSArray<NSString*>* titles = menuTitles(cellMenu(2, 1));
+        expect([titles isEqualToArray:@[ @"Copy", @"Copy Row", @"Copy Row as INSERT", @"", @"Edit Cell",
+                                         @"Set to Empty String", @"Set to NULL" ]],
+               [@"the menu of a cell offers the edits: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        expect(chooseInCellMenu(2, 1, @"Set to NULL"), @"Set to NULL");
+        rova::StrView text{};
+        bool null = false;
+        expect(session.cell_edited(active, 2, 1) && session.cell_text(active, 2, 1, &text, &null) && null,
+               @"Set to NULL gives the cell a NULL edit");
+        expect(chooseInCellMenu(2, 1, @"Revert Change") && !session.cell_edited(active, 2, 1),
+               @"Revert Change drops the edit of the cell");
+        expect(chooseInCellMenu(2, 1, @"Set to NULL") && chooseInCellMenu(1, 2, @"Set to Empty String") &&
+                   session.cell_text(active, 1, 2, &text, &null) && !null && text.len == 0,
+               @"Set to Empty String gives the cell an empty text, not NULL");
+        expect(session.pending_edits(active) == 4, @"four edits wait");
+        return choose(@"Query", @"Reload Table");
+    });
+    add(@"reload question", answerDiscard(@"Discard 4 changes to people?", @"Discard and Reload", @"edits.cancel",
+                                          @"Reload Table asks before it drops the edits"));
+    add(@"reload kept", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.pending_edits(session.active()) == 4 && !session.query_running(session.active()),
+               @"Cancel keeps the edits and the rows");
+        return filterCommand(@"id > 1", @selector(insertNewline:))();
+    });
+    add(@"filter question", answerDiscard(@"Discard 4 changes to people?", @"Discard and Filter", @"edits.cancel",
+                                          @"a filter asks too"));
+    add(@"filter kept", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.pending_edits(session.active()) == 4 && session.table_filter(session.active()).len == 0 &&
+                   filterField().stringValue.length == 0,
+               [NSString stringWithFormat:@"Cancel keeps the edits and shows the filter in force (%@)",
+                                          filterField().stringValue]);
+        [mainWindow() makeFirstResponder:gridView()];
+        return clickHeader(1)();
+    });
+    add(@"sort question", answerDiscard(@"Discard 4 changes to people?", @"Discard and Sort", @"edits.cancel",
+                                        @"a header click asks too"));
+    add(@"apply", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.pending_edits(session.active()) == 4, @"the edits still wait");
+        shoot(mainWindow(), @"42_edit_four");
+        return choose(@"Query", @"Apply Changes");
+    });
+    add(@"applied", waitApplied(path, kPeopleRows, @"1:Lan:Huế Mới,2:Nam:,3:NULL:Huế",
+                                @"Apply Changes writes every edit and loads the rows again"));
+    add(@"applied status", ^BOOL {
+        expect([workspaceStatus() containsString:@"3 rows updated"] && ![workspaceStatus() containsString:@"change"],
+               [@"the status counts the rows: " stringByAppendingString:workspaceStatus()]);
+        expect(typeInCell(0, 1, @"Lan 2", @selector(insertNewline:)), @"an edit of Lan");
+        expect(execSqlite(path, "DELETE FROM people WHERE id = 1"), @"another connection deletes that row");
+        return choose(@"Query", @"Apply Changes");
+    });
+    add(@"conflict", waitApplyFailed(@"Nothing applied, row 1 changed or is gone", 1,
+                                     @"an edit of a row that is gone fails and keeps the edit"));
+    add(@"discard", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([fileRows(path, kPeopleRows) isEqualToString:@"2:Nam:,3:NULL:Huế"], @"the failed apply wrote nothing");
+        expect(menuAction(@"Query", @"Discard Changes") && session.pending_edits(session.active()) == 0 &&
+                   !session.cell_edited(session.active(), 0, 1),
+               @"Discard Changes drops the edit without a question");
+        return choose(@"Query", @"Reload Table");
+    });
+    add(@"reloaded", waitIds(@"2,3", @"Reload Table runs without a question once nothing waits"));
+    add(@"key edit", ^BOOL {
+        expect(typeInCell(0, 0, @"20", @selector(insertNewline:)), @"an edit of a key");
+        return choose(@"Query", @"Apply Changes");
+    });
+    add(@"key applied", waitApplied(path, kPeopleRows, @"3:NULL:Huế,20:Nam:", @"a key edit finds its row by the old key"));
+    add(@"duplicate", ^BOOL {
+        expect(typeInCell(0, 0, @"20", @selector(insertNewline:)), @"a key that another row holds");
+        return choose(@"Query", @"Apply Changes");
+    });
+    add(@"duplicate failed", waitApplyFailed(@"Nothing applied, row 1: UNIQUE constraint failed", 1,
+                                             @"a duplicate key shows the error of the server"));
+    add(@"view", ^BOOL {
+        expect(menuAction(@"Query", @"Discard Changes"), @"Discard Changes");
+        return clickNode(^uint32_t {
+            return findNode(@"grown", rova::SchemaNodeKind::View, rova::kNoNode);
+        }, NO, 2, @"the grown row")();
+    });
+    add(@"grown", waitTableTab(@"grown", @"id", 2, @"a view opens in a table tab"));
+    add(@"view refused", ^BOOL {
+        expect(clickCell(0, 1, 2), @"a double click on a cell of the view");
+        const BOOL hidden = !cellField() || cellField().hidden;
+        expect(hidden && [workspaceStatus() containsString:@"A view cannot be edited"] &&
+                   ![menuTitles(cellMenu(0, 1)) containsObject:@"Edit Cell"],
+               [@"a view takes no edits: " stringByAppendingString:workspaceStatus()]);
+        return YES;
+    });
+    add(@"open tags", clickNode(tableNamed(@"tags"), NO, 2, @"the tags row"));
+    add(@"tags", waitTableTab(@"tags", @"label", 1, @"a table without a primary key opens"));
+    add(@"tags refused", ^BOOL {
+        expect(clickCell(0, 0, 1), @"a click on a cell of tags");
+        [gridView() doCommandBySelector:@selector(insertNewline:)];
+        expect((!cellField() || cellField().hidden) && [workspaceStatus() containsString:@"no primary key"],
+               [@"a table without a primary key takes no edits: " stringByAppendingString:workspaceStatus()]);
+        return YES;
+    });
+    add(@"open files", clickNode(tableNamed(@"files"), NO, 2, @"the files row"));
+    add(@"files", waitTableTab(@"files", @"id", 1, @"a table with a blob opens"));
+    add(@"blob refused", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t active = session.active();
+        expect(!session.can_edit_cell(active, 0, 1) && session.can_edit_cell(active, 0, 0) &&
+                   [@(session.edit_refusal(active, 0, 1) ?: "") containsString:@"blob"],
+               @"a blob cell takes no edit, the other cells of its row do");
+        return YES;
+    });
+    add(@"open pairs", clickNode(tableNamed(@"pairs"), NO, 2, @"the pairs row"));
+    add(@"pairs", waitTableTab(@"pairs", @"a", 2, @"a table with two key columns opens"));
+    add(@"pairs edit", ^BOOL {
+        expect(typeInCell(1, 2, @"deux", @selector(insertNewline:)), @"an edit of a row with two key columns");
+        return choose(@"Query", @"Apply Changes");
+    });
+    add(@"pairs applied", waitApplied(path, @"SELECT * FROM pairs ORDER BY a, b", @"1:x:one,1:y:deux",
+                                      @"both key columns pick the row"));
+    add(@"close", ^BOOL {
+        expect(typeInCell(0, 2, @"uno", @selector(insertNewline:)), @"an edit before closing");
+        return choose(@"File", @"Close Tab");
+    });
+    add(@"close question", answerDiscard(@"Discard 1 change to pairs?", @"Discard and Close", @"edits.discard",
+                                         @"Close Tab asks before it drops the edit"));
+    add(@"closed", ^BOOL {
+        rova::Session& session = rova::app().session;
+        BOOL open = NO;
+        for (uint32_t i = rova::kFirstQueryTab; i < rova::kTabCount; i++) {
+            open = open || (session.is_table_tab(i) && [tabLabel(i) isEqualToString:@"pairs"]);
+        }
+        if (open && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(!open && [fileRows(path, @"SELECT * FROM pairs ORDER BY a, b") isEqualToString:@"1:x:one,1:y:deux"],
+               @"Discard and Close closes the tab and writes nothing");
+        return clickNode(tableNamed(@"people"), NO, 2, @"the people row")();
+    });
+    add(@"people again", ^BOOL {
+        rova::Session& session = rova::app().session;
+        if (![tabLabel(session.active()) isEqualToString:@"people"] && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(typeInCell(0, 1, @"Bao", @selector(insertNewline:)) && session.pending_edits(session.active()) == 1,
+               @"an edit before closing the window");
+        later(^{
+            [mainWindow() performClose:nil];
+        });
+        return YES;
+    });
+    add(@"window question", answerQuit(@"A table tab has changes that were not applied",
+                                       @"Quitting discards them. Apply Changes (⌘S) writes them to the database.",
+                                       @[ @"Discard and Quit", @"Cancel" ], @"Cancel",
+                                       @"closing the window asks about the edits"));
+    add(@"window kept", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(mainWindow().isVisible && session.tabs_with_pending_edits() == 1, @"Cancel keeps the window and the edit");
+        quitFromMenu();
+        return YES;
+    });
+    add(@"quit question", answerQuit(@"A table tab has changes that were not applied",
+                                     @"Quitting discards them. Apply Changes (⌘S) writes them to the database.",
+                                     @[ @"Discard and Quit", @"Cancel" ], @"Discard and Quit",
+                                     @"quitting asks the same question"));
+    add(@"quitting", ^BOOL {
+        return NO;
     });
 }
 
@@ -2761,6 +3303,8 @@ static BOOL buildScenario(NSString* which) {
         addBrowse();
     } else if ([which isEqualToString:@"table"]) {
         addTable();
+    } else if ([which isEqualToString:@"edit"]) {
+        addEdit();
     } else if ([which isEqualToString:@"cleanup"]) {
         addCleanup();
     } else {
