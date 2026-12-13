@@ -28,7 +28,7 @@ SQLite works out of the box, PostgreSQL and MySQL load their client library from
 
 ## Build
 
-Needs the Xcode command line tools, CMake and Ninja, plus the Homebrew formulas above for PostgreSQL and MySQL support
+Needs the Xcode command line tools, CMake and Ninja
 
 ```sh
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -36,6 +36,15 @@ cmake --build build
 open build/Rova.app
 ```
 
+This build loads PostgreSQL and MySQL support from Homebrew (`brew install libpq mysql-client@8.4`). To carry the client libraries inside the app instead, build them once from pinned sources (a few minutes, plus about 560 MB of downloads) and point CMake at them:
+
+```sh
+scripts/build_client_libs.sh "$PWD/build/clientlibs"
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DROVA_EMBED_CLIENT_LIBS=ON \
+  -DROVA_PQ_PREFIX="$PWD/build/clientlibs" -DROVA_MYSQL_PREFIX="$PWD/build/clientlibs"
+cmake --build build
+```
+
 ## License
 
-Rova is released under the [MIT License](LICENSE)
+Rova is released under the [MIT License](LICENSE). A build with the embedded client libraries also carries OpenSSL (Apache License 2.0), libpq (PostgreSQL License) and the MySQL client library (GPL 2.0 with the Universal FOSS Exception), with their license texts and source links in `Rova.app/Contents/Resources/Licenses`

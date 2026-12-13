@@ -322,10 +322,10 @@ bool bind(void* lib, const char* name, Fn* out) {
     return *out != nullptr;
 }
 
-void load_mysql() {
-    void* lib = dlopen(ROVA_MYSQL_DYLIB, RTLD_NOW | RTLD_LOCAL);
+bool load_mysql_from(const char* path) {
+    void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (lib == nullptr) {
-        return;
+        return false;
     }
     MysqlApi api = {};
     const bool ok =
@@ -348,9 +348,19 @@ void load_mysql() {
     if (ok && api.client_version() / 100 == MYSQL_VERSION_ID / 100 && api.library_init(0, nullptr, nullptr) == 0) {
         g_my = api;
         g_my_loaded = true;
-        return;
+        return true;
     }
     dlclose(lib);
+    return false;
+}
+
+void load_mysql() {
+#ifdef ROVA_MYSQL_EMBEDDED
+    if (load_mysql_from("@executable_path/../Frameworks/" ROVA_MYSQL_EMBEDDED)) {
+        return;
+    }
+#endif
+    load_mysql_from(ROVA_MYSQL_DYLIB);
 }
 
 bool ensure_mysql() {
