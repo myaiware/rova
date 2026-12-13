@@ -1,6 +1,7 @@
 #import "app_delegate.hpp"
 
 #import "connections.hpp"
+#import "export_sheet.hpp"
 
 #include "app_state.hpp"
 #include "grid_host_view.hpp"
@@ -41,6 +42,7 @@ constexpr NSInteger kTagFilterObjects = 24;
 constexpr NSInteger kTagApplyChanges = 25;
 constexpr NSInteger kTagDiscardChanges = 26;
 constexpr NSInteger kTagShowDiagram = 27;
+constexpr NSInteger kTagExportDiagram = 28;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -65,6 +67,7 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     NSString* _pendingPath;
     RovaConnectionsSheet* _connections;
     RovaSqlSheet* _sqlSheet;
+    RovaExportSheet* _exportSheet;
     bool _launched;
     NSTimer* _quitCommit;
 }
@@ -183,6 +186,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_submenu(file, @"Connect To", connect_to).tag = kTagConnectTo;
     [file addItem:[NSMenuItem separatorItem]];
     add_item(file, @"Open SQLite DB…", @selector(openDocument:), @"o", NSEventModifierFlagCommand, self, kTagOpenSqlite);
+    [file addItem:[NSMenuItem separatorItem]];
+    add_item(file, @"Export Diagram…", @selector(exportDiagram:), @"e", NSEventModifierFlagCommand | NSEventModifierFlagShift,
+             self, kTagExportDiagram);
     [file addItem:[NSMenuItem separatorItem]];
     add_item(file, @"Close Database", @selector(closeDatabase:), @"w", NSEventModifierFlagCommand | NSEventModifierFlagShift,
              self, kTagCloseDatabase);
@@ -320,6 +326,10 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return has_db && !session.schema_loading();
         case kTagShowDiagram:
             return has_db;
+        case kTagExportDiagram: {
+            uint64_t generation = 0;
+            return session.drawn_diagram(session.active(), &generation) != nullptr;
+        }
         case kTagClose:
             item.title = (NSApp.keyWindow && NSApp.keyWindow != _window) || !session.is_query_tab(session.active())
                              ? @"Close Window"
@@ -373,6 +383,18 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         _connections = [[RovaConnectionsSheet alloc] initWithDelegate:self];
     }
     [_connections beginForWindow:_window newConnection:create];
+}
+
+- (void)exportDiagram:(id)sender {
+    Session& session = app().session;
+    uint64_t generation = 0;
+    if (_window.attachedSheet || session.drawn_diagram(session.active(), &generation) == nullptr) {
+        return;
+    }
+    if (!_exportSheet) {
+        _exportSheet = [[RovaExportSheet alloc] init];
+    }
+    [_exportSheet beginForWindow:_window tab:session.active()];
 }
 
 - (void)runSql:(id)sender {
