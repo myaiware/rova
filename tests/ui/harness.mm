@@ -2606,7 +2606,7 @@ static void addBrowse(void) {
         gWait = 0;
         NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
         NSArray<NSString*>* titles = [menu.itemArray valueForKey:@"title"];
-        expect([titles isEqualToArray:@[ @"Open", @"Copy Name", @"", @"Refresh Objects" ]] &&
+        expect([titles isEqualToArray:@[ @"Open", @"Copy Name", @"Show ER Diagram", @"", @"Refresh Objects" ]] &&
                    [sidebarSelection() isEqualToString:@"people"],
                [@"a right click selects the row and offers its actions: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
         NSMenuItem* item = [menu itemWithTitle:@"Open"];
@@ -3104,9 +3104,14 @@ static void addDiagram(void) {
         expect((!queryEditor() || queryEditor().enclosingScrollView.hidden) && filterField().hidden,
                @"a diagram tab has no editor and no filter field");
         expect(session.shows_diagram() && !session.shows_grid(), @"the results area shows the diagram");
-        expect([sidebarSelection() isEqualToString:@"order"], @"the sidebar keeps the order table selected");
+        expect([sidebarSelection() isEqualToString:@"order"] && session.sidebar_focused(),
+               @"the sidebar keeps the order table selected and the keyboard, as after opening a table");
+        [gridView() doCommandBySelector:@selector(insertTab:)];
+        expect(!session.sidebar_focused() && [diagramSelection() isEqualToString:@"order"],
+               @"Tab hands the keyboard to the diagram and keeps its selection");
         [gridView() insertText:@"7" replacementRange:NSMakeRange(NSNotFound, 0)];
-        expect(!session.prompt_active(), @"a digit opens no Go to Row prompt");
+        expect(!session.prompt_active() && session.sidebar_chrome().filter.len == 0,
+               @"a digit on the diagram opens no Go to Row prompt and filters nothing");
         const rova::ErView& view = session.diagram_view(active);
         const rova::ErBox& order = view.diagram()->box(diagramBox(@"order"));
         expect(order.x >= view.scroll_x() && order.y >= view.scroll_y() &&
