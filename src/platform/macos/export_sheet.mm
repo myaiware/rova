@@ -328,6 +328,7 @@ NSPopUpButton* popup(NSArray<NSString*>* titles, NSString* identifier, id target
 }
 
 - (void)themeChanged:(id)sender {
+    _status.stringValue = @"";
     [self update];
 }
 

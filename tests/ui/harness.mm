@@ -3156,6 +3156,8 @@ static void addDiagramExport(NSString* path, NSString* label) {
         expect(refused && sheetNamed(@"export.sheet") != nil &&
                    [why isEqualToString:@"Could not write the file: Permission denied"],
                [@"a folder it cannot write to keeps the sheet and says why: " stringByAppendingString:why]);
+        choosePopup(@"export.theme", @"Dark");
+        expect([control(@"export.status") stringValue].length == 0, @"changing an option clears the reason");
         expect(exportTo(png) && sheetNamed(@"export.sheet") == nil, @"exporting a PNG ends the sheet");
         NSBitmapImageRep* rep = (NSBitmapImageRep*)[NSBitmapImageRep imageRepWithContentsOfFile:png];
         NSString* size = [NSString stringWithFormat:@"%ld × %ld px", (long)rep.pixelsWide, (long)rep.pixelsHigh];
