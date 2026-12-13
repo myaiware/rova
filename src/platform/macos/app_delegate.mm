@@ -35,6 +35,9 @@ constexpr NSInteger kTagPreviousTab = 18;
 constexpr NSInteger kTagBegin = 19;
 constexpr NSInteger kTagCommit = 20;
 constexpr NSInteger kTagRollback = 21;
+constexpr NSInteger kTagToggleSidebar = 22;
+constexpr NSInteger kTagRefreshObjects = 23;
+constexpr NSInteger kTagFilterObjects = 24;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -209,6 +212,15 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_item(query, @"Run SQL…", @selector(runSql:), @"e", NSEventModifierFlagCommand, self, kTagRunSql);
     add_submenu(bar, @"Query", query);
 
+    NSMenu* view = [[NSMenu alloc] initWithTitle:@"View"];
+    add_item(view, @"Hide Sidebar", @selector(toggleSidebar:), @"s", NSEventModifierFlagCommand | NSEventModifierFlagControl,
+             self, kTagToggleSidebar);
+    add_item(view, @"Filter Objects", @selector(filterObjects:), @"f", NSEventModifierFlagCommand | NSEventModifierFlagOption,
+             self, kTagFilterObjects);
+    add_item(view, @"Refresh Objects", @selector(refreshObjects:), @"r", NSEventModifierFlagCommand | NSEventModifierFlagOption,
+             self, kTagRefreshObjects);
+    add_submenu(bar, @"View", view);
+
     NSMenu* window = [[NSMenu alloc] initWithTitle:@"Window"];
     add_item(window, @"Minimize", @selector(performMiniaturize:), @"m");
     add_item(window, @"Zoom", @selector(performZoom:), @"", 0);
@@ -277,6 +289,13 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return !session.query_running(session.active()) && session.has_open_transaction(session.active());
         case kTagNewQuery:
             return session.can_open_query_tab();
+        case kTagToggleSidebar:
+            item.title = session.sidebar_visible() ? @"Hide Sidebar" : @"Show Sidebar";
+            return has_db;
+        case kTagFilterObjects:
+            return has_db;
+        case kTagRefreshObjects:
+            return has_db && !session.schema_loading();
         case kTagClose:
             item.title = (!NSApp.keyWindow || NSApp.keyWindow == _window) && session.is_query_tab(session.active())
                              ? @"Close Query"
@@ -559,6 +578,27 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 - (void)previousTab:(id)sender {
     app().session.step_tab(-1);
+    [_view syncWorkspace];
+}
+
+- (void)toggleSidebar:(id)sender {
+    Session& session = app().session;
+    session.set_sidebar_visible(!session.sidebar_visible());
+    [_view syncWorkspace];
+}
+
+- (void)filterObjects:(id)sender {
+    Session& session = app().session;
+    if (!session.sidebar_visible()) {
+        session.set_sidebar_visible(true);
+    }
+    [_window makeFirstResponder:_view];
+    session.set_sidebar_focused(true);
+    [_view syncWorkspace];
+}
+
+- (void)refreshObjects:(id)sender {
+    app().session.reload_schema();
     [_view syncWorkspace];
 }
 

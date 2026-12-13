@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/schema_model.hpp"
 #include "core/table_store.hpp"
+#include "db/catalog.hpp"
 #include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
 #include "db/pg_session.hpp"
@@ -10,6 +12,7 @@
 #include "db/sqlite_source.hpp"
 #include "render/chrome_view.hpp"
 #include "render/grid_view.hpp"
+#include "render/sidebar_view.hpp"
 
 #include <cstdint>
 
@@ -21,6 +24,7 @@ inline constexpr uint32_t kFirstQueryTab = 2;
 inline constexpr uint32_t kMaxQueryTabs = 32;
 inline constexpr uint32_t kTabCount = kFirstQueryTab + kMaxQueryTabs;
 inline constexpr float kDefaultEditorHeightPt = 220.0f;
+inline constexpr uint32_t kMaxSidebarBuildRows = 1024;
 static_assert(kTabCount <= kMaxWorkspaceTabs);
 
 enum class DbKind : uint8_t { None, Sqlite, Postgres, Mysql };
@@ -88,6 +92,7 @@ public:
     bool refresh();
     // Any loader of any tab, so a background tab that finishes still gets its label redrawn.
     bool busy() const;
+    bool rows_loading() const;
 
     // The whole content view; each grid gets the results area of its tab.
     void set_window(const GridViewport& window);
@@ -119,6 +124,38 @@ public:
 
     void set_char_width_all(float advance_pt);
 
+    // The schema browser of the open database, shown unless the user hid it.
+    bool sidebar_shown() const { return sidebar_visible_ && kind_ != DbKind::None; }
+    bool sidebar_visible() const { return sidebar_visible_; }
+    void set_sidebar_visible(bool visible);
+    void set_sidebar_width(float width_pt);
+    SidebarView& sidebar_view() { return sidebar_view_; }
+    const SchemaModel& schema() const { return schema_; }
+    // The rows SidebarView::build draws, from its first visible row on.
+    uint32_t sidebar_rows(SidebarRow* out, uint32_t capacity);
+    SidebarChrome sidebar_chrome() const;
+    bool sidebar_focused() const { return sidebar_focused_; }
+    void set_sidebar_focused(bool focused);
+    // A node of schema(), or kNoNode.
+    uint32_t sidebar_selection() const { return sidebar_selected_; }
+    void sidebar_click(uint32_t row, bool on_disclosure, uint32_t clicks);
+    void sidebar_move(int64_t rows);
+    void sidebar_move_to_end(bool last);
+    // Left collapses or goes to the parent, right expands or goes to the first child.
+    void sidebar_left();
+    void sidebar_right();
+    // Opens the selected table or view, or toggles a schema or group.
+    bool sidebar_activate();
+    // Shows a table or view of schema() in the database tab.
+    bool open_object(uint32_t node);
+    void sidebar_filter_input(StrView text);
+    void sidebar_filter_backspace();
+    // False when the filter was already empty.
+    bool sidebar_filter_clear();
+    // Loads the catalog of the open database again.
+    bool reload_schema();
+    bool schema_loading() const { return schema_pending_; }
+
     bool prompt_active() const { return prompt_active_; }
     void prompt_open();
     void prompt_cancel();
@@ -148,6 +185,12 @@ private:
 
     bool load_current();
     void stop_loaders();
+    void start_catalog();
+    void finish_catalog();
+    void open_home_schema();
+    void select_shown_table();
+    void sidebar_select(uint32_t node);
+    void sync_sidebar();
     void apply_viewports();
     void set_error(StrView message);
     bool open_server(DbKind kind, const char* url, const char* sql);
@@ -192,6 +235,22 @@ private:
     bool prompt_active_ = false;
     char prompt_[24] = {};
     uint32_t prompt_len_ = 0;
+
+    CatalogLoader catalog_;
+    SchemaModel schema_;
+    SidebarView sidebar_view_;
+    bool schema_pending_ = false;
+    bool sidebar_visible_ = true;
+    bool sidebar_focused_ = false;
+    float sidebar_width_pt_ = kSidebarDefaultWidthPt;
+    uint32_t sidebar_selected_ = kNoNode;
+    char sqlite_path_[1024] = {};
+    char filter_[kMaxSchemaFilter] = {};
+    uint32_t filter_len_ = 0;
+    char sidebar_message_[256] = {};
+    // The table or view the database tab shows, when the sidebar opened it.
+    char db_object_[128] = {};
+    char sidebar_counts_[kMaxSidebarBuildRows][12] = {};
 };
 
 }  // namespace rova

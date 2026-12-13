@@ -50,7 +50,7 @@ float ChromeView::snap(float pt) const {
     return std::round(pt * viewport_.scale) / viewport_.scale;
 }
 
-WorkspaceLayout ChromeView::layout(bool editor, float editor_height_pt) const {
+WorkspaceLayout ChromeView::layout(bool editor, float editor_height_pt, float sidebar_width_pt) const {
     const float w = snap(viewport_.width_pt);
     const float h = snap(viewport_.height_pt);
     const float top = std::min(snap(viewport_.top_inset_pt), h);
@@ -58,10 +58,23 @@ WorkspaceLayout ChromeView::layout(bool editor, float editor_height_pt) const {
     WorkspaceLayout out;
     out.tab_bar = {0, 0, w, top};
     out.status_bar = {0, status_y, w, h - status_y};
+    out.sidebar = {0, top, 0, status_y - top};
+    out.sidebar_splitter = {0, top, 0, status_y - top};
+    float left = 0;
+    if (sidebar_width_pt > 0) {
+        const float line = snap(std::max(kSidebarSplitterWidthPt, 1.0f / viewport_.scale));
+        // In a window too narrow for both minimums the sidebar keeps its minimum and the main area shrinks.
+        const float most = std::max(kSidebarMinWidthPt, std::min(kSidebarMaxWidthPt, w - kMainMinWidthPt - line));
+        const float sw = std::min(snap(std::clamp(sidebar_width_pt, kSidebarMinWidthPt, most)), std::max(0.0f, w - line));
+        out.sidebar = {0, top, sw, status_y - top};
+        out.sidebar_splitter = {sw, top, line, status_y - top};
+        left = snap(sw + line);
+    }
+    const float mw = std::max(0.0f, w - left);
     if (!editor) {
-        out.editor = {0, top, w, 0};
-        out.splitter = {0, top, w, 0};
-        out.results = {0, top, w, status_y - top};
+        out.editor = {left, top, mw, 0};
+        out.splitter = {left, top, mw, 0};
+        out.results = {left, top, mw, status_y - top};
         return out;
     }
     const float room = std::max(0.0f, status_y - top - kSplitterHeightPt);
@@ -69,9 +82,9 @@ WorkspaceLayout ChromeView::layout(bool editor, float editor_height_pt) const {
     const float least = std::min(kEditorMinHeightPt, most);
     const float editor_bottom = snap(top + std::clamp(editor_height_pt, least, most));
     const float splitter_bottom = std::min(status_y, snap(editor_bottom + kSplitterHeightPt));
-    out.editor = {0, top, w, editor_bottom - top};
-    out.splitter = {0, editor_bottom, w, splitter_bottom - editor_bottom};
-    out.results = {0, splitter_bottom, w, status_y - splitter_bottom};
+    out.editor = {left, top, mw, editor_bottom - top};
+    out.splitter = {left, editor_bottom, mw, splitter_bottom - editor_bottom};
+    out.results = {left, splitter_bottom, mw, status_y - splitter_bottom};
     return out;
 }
 
@@ -120,12 +133,18 @@ uint32_t ChromeView::build(GlyphAtlas& atlas, const WorkspaceChrome& chrome, con
     splitter_rect_ = layout.splitter;
     if (layout.splitter.h > 0) {
         fill(layout.splitter, kBarBg);
+        const float x0 = px(layout.splitter.x);
+        const float x1 = px(layout.splitter.x + layout.splitter.w);
         const float y0 = px(layout.splitter.y);
         const float y1 = px(layout.splitter.y + layout.splitter.h);
-        em.solid(0, y0, width_px, hair, kBarBorder);
-        em.solid(0, y1 - hair, width_px, hair, kBarBorder);
+        em.solid(x0, y0, x1 - x0, hair, kBarBorder);
+        em.solid(x0, y1 - hair, x1 - x0, hair, kBarBorder);
         const float grip_w = px(kGripWidthPt);
-        em.solid(std::round((width_px - grip_w) * 0.5f), std::round((y0 + y1) * 0.5f) - hair, grip_w, 2 * hair, kGrip);
+        em.solid(std::round((x0 + x1 - grip_w) * 0.5f), std::round((y0 + y1) * 0.5f) - hair, grip_w, 2 * hair, kGrip);
+    }
+    sidebar_splitter_rect_ = layout.sidebar_splitter;
+    if (layout.sidebar_splitter.w > 0) {
+        fill(layout.sidebar_splitter, kBarBorder);
     }
     fill(layout.status_bar, kBarBg);
     em.solid(0, px(layout.status_bar.y), width_px, hair, kBarBorder);
@@ -250,6 +269,13 @@ ChromeHit ChromeView::hit_test(float x_pt, float y_pt) const {
                        splitter_rect_.h + 2 * kSplitterSlopPt};
         if (inside(grab, x_pt, y_pt)) {
             return {ChromeHitKind::Splitter, 0};
+        }
+    }
+    if (sidebar_splitter_rect_.w > 0 && sidebar_splitter_rect_.h > 0) {
+        RectPt grab = {sidebar_splitter_rect_.x - kSplitterSlopPt, sidebar_splitter_rect_.y,
+                       sidebar_splitter_rect_.w + 2 * kSplitterSlopPt, sidebar_splitter_rect_.h};
+        if (inside(grab, x_pt, y_pt)) {
+            return {ChromeHitKind::SidebarSplitter, 0};
         }
     }
     return {ChromeHitKind::None, 0};
