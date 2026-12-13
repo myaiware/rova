@@ -14,6 +14,9 @@ constexpr size_t kErDiagramReserve = size_t(1) << 30;
 constexpr uint32_t kSweeps = 4;
 constexpr uint32_t kNone = UINT32_MAX;
 constexpr StrView kDot = {".", 1};
+// The circle of an optional parent, in marks from the box; the edge stops at it so it never runs through.
+constexpr double kCircleCenter = 1.25;
+constexpr double kCircleRadius = 0.3;
 
 uint32_t cells(StrView text, uint32_t max_cells) {
     const uint32_t width = rova_utf8_display_width(text.ptr, text.len, max_cells);
@@ -102,8 +105,8 @@ void parent_mark(SegmentSink& sink, const ErMetrics& m, double px, double py, do
         sink.line(second, py - s, second, py + s);
         return;
     }
-    const double cx = px + dir * m.mark * 1.25;
-    const double r = m.mark * 0.3;
+    const double cx = px + dir * kCircleCenter * m.mark;
+    const double r = kCircleRadius * m.mark;
     double x0 = cx + r;
     double y0 = py;
     for (int i = 1; i <= 8; ++i) {
@@ -847,7 +850,7 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
     uint64_t segment_cap = 0;
     for (uint32_t r = 0; r < relation_count; ++r) {
         const uint32_t span = chain_start[r + 1] - chain_start[r];
-        segment_cap += (span > 0 ? 2 * static_cast<uint64_t>(span) + 2 : 4) + 12;
+        segment_cap += (span > 0 ? 2 * static_cast<uint64_t>(span) + 2 : 4) + 13;
     }
     edges_ = zeroed<ErEdge>(a, relation_count);
     segments_ = zeroed<ErSegment>(a, segment_cap);
@@ -856,10 +859,12 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
         return false;
     }
     SegmentSink sink{segments_, 0};
+    const double circle_near = (kCircleCenter - kCircleRadius) * m.mark;
+    const double circle_far = (kCircleCenter + kCircleRadius) * m.mark;
     for (uint32_t r = 0; r < relation_count; ++r) {
         const ErRelation& rel = model.relation(r);
         ErEdge& edge = edges_[edge_count_++];
-        edge = {r, sink.count, 0, 0, 0, 0, 0};
+        edge = {r, rel.child, rel.parent, sink.count, 0, 0, 0, 0, 0};
         if (rel.child == rel.parent) {
             const ErBox& box = boxes_[rel.child];
             const double right = box.x + box.w;
@@ -876,16 +881,26 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
             const double lx = base + 2 * m.mark + loop_track[r] * m.track;
             sink.line(right, y0, lx, y0);
             sink.line(lx, y0, lx, y1);
-            sink.line(lx, y1, right, y1);
+            if (rel.optional) {
+                sink.line(lx, y1, right + circle_far, y1);
+                sink.line(right + circle_near, y1, right, y1);
+            } else {
+                sink.line(lx, y1, right, y1);
+            }
             child_mark(sink, m, right, y0, 1, rel.one_to_one);
             parent_mark(sink, m, right, y1, 1, rel.optional);
         } else {
             const uint32_t first = chain[chain_start[r]];
             const uint32_t last = chain[chain_start[r + 1] - 1];
+            const bool child_right = last == rel.child;
             const double start_x = node_x[first] + bw[first];
             const double start_y = port_y(first, r);
             double px = start_x;
             double py = start_y;
+            if (rel.optional && child_right) {
+                sink.line(start_x, start_y, start_x + circle_near, start_y);
+                px = start_x + circle_far;
+            }
             for (uint32_t i = chain_start[r]; i + 1 < chain_start[r + 1]; ++i) {
                 const uint32_t ve = ve_start[r] + (i - chain_start[r]);
                 const double y1 = port_y(chain[i + 1], r);
@@ -899,8 +914,12 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
             }
             const double end_x = node_x[last];
             const double end_y = port_y(last, r);
-            sink.line(px, py, end_x, end_y);
-            const bool child_right = last == rel.child;
+            if (rel.optional && !child_right) {
+                sink.line(px, py, end_x - circle_far, end_y);
+                sink.line(end_x - circle_near, end_y, end_x, end_y);
+            } else {
+                sink.line(px, py, end_x, end_y);
+            }
             const double cx = child_right ? end_x : start_x;
             const double cy = child_right ? end_y : start_y;
             const double ox = child_right ? start_x : end_x;

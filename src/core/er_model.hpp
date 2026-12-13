@@ -145,6 +145,9 @@ struct ErSegment {
 
 struct ErEdge {
     uint32_t relation;
+    // Boxes of the referencing and the referenced table.
+    uint32_t child;
+    uint32_t parent;
     uint32_t first_segment;
     uint32_t segment_count;
     // Bounding box of its segments.

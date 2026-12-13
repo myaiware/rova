@@ -6,7 +6,8 @@
 namespace rova {
 
 // Mirrors struct GpuQuad / GpuUniforms in shaders/grid.metal; keep both in sync.
-enum : uint32_t { kQuadSolid = 0, kQuadGlyph = 1 };
+// A line quad runs corner to corner, inset by u / 64 px and v / 64 px wide; kQuadLineRising goes up to the right.
+enum : uint32_t { kQuadSolid = 0, kQuadGlyph = 1, kQuadLine = 2, kQuadLineRising = 3 };
 
 struct alignas(16) GpuQuad {
     float x, y, w, h;

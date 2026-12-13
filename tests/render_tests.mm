@@ -1,11 +1,14 @@
 #import <Metal/Metal.h>
 
 #include "core/arena.hpp"
+#include "core/er_model.hpp"
+#include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "render/chrome_view.hpp"
 #include "render/glyph_atlas.hpp"
 #include "render/grid_view.hpp"
 #include "render/hud.hpp"
+#include "render/er_view.hpp"
 #include "render/metal_renderer.hpp"
 #include "render/sidebar_view.hpp"
 
@@ -1116,6 +1119,230 @@ static void test_sidebar_render(id<MTLDevice> device, id<MTLLibrary> library) {
     renderer.shutdown();
 }
 
+// nullptr stands for SQL NULL.
+static bool fill_rows(TableStore& store, uint32_t columns, const char* const* cells, uint32_t rows) {
+    if (!store.begin_materialized(columns)) {
+        return false;
+    }
+    for (uint32_t c = 0; c < columns; ++c) {
+        if (!store.set_column(c, {"c", 1}, CellKind::Text, 8)) {
+            return false;
+        }
+    }
+    store.publish_schema();
+    for (uint32_t r = 0; r < rows; ++r) {
+        CellSlice* row = store.append_row();
+        if (!row) {
+            return false;
+        }
+        for (uint32_t c = 0; c < columns; ++c) {
+            const char* text = cells[r * columns + c];
+            if (text == nullptr) {
+                row[c] = make_cell(0, 0, CellKind::Null);
+                continue;
+            }
+            const uint32_t len = static_cast<uint32_t>(strlen(text));
+            uint32_t offset = 0;
+            char* bytes = store.alloc_bytes(len, &offset);
+            if (!bytes) {
+                return false;
+            }
+            memcpy(bytes, text, len);
+            row[c] = make_cell(offset, len, CellKind::Text);
+        }
+    }
+    store.publish_rows();
+    store.finish(LoadState::Done, {"", 0});
+    return true;
+}
+
+struct ErFixture {
+    TableStore catalog;
+    TableStore keys;
+    SchemaModel schema;
+    ErModel model;
+    ErDiagram diagram;
+};
+
+// customers <- orders (optional) <- order_items (mandatory, part of its key), and a table without keys.
+static void make_er_fixture(ErFixture& f, float advance_pt) {
+    static const char* const catalog[] = {
+        "public", "customers",   "table", "id",          "integer", "1", "1",
+        "public", "customers",   "table", "name",        "text",    "0", nullptr,
+        "public", "order_items", "table", "order_id",    "integer", "1", "1",
+        "public", "order_items", "table", "line",        "integer", "1", "2",
+        "public", "order_items", "table", "product",     "text",    "0", nullptr,
+        "public", "orders",      "table", "id",          "integer", "1", "1",
+        "public", "orders",      "table", "customer_id", "integer", "0", nullptr,
+        "public", "settings",    "table", "name",        "text",    "1", "1",
+    };
+    static const char* const keys[] = {
+        "public", "order_items", "items_order_fk",    "1", "order_id",    "public", "orders",    "id",
+        "public", "orders",      "orders_customer_fk", "1", "customer_id", "public", "customers", "id",
+    };
+    CHECK(fill_rows(f.catalog, kCatalogColumns, catalog, 8));
+    CHECK(fill_rows(f.keys, kKeysColumns, keys, 2));
+    CHECK(f.schema.build(f.catalog, false));
+    CHECK(f.model.build(f.schema, &f.keys, {"public", 6}, false, false));
+    CHECK(f.model.entity_count() == 4 && f.model.relation_count() == 2);
+    CHECK(f.diagram.layout(f.model, er_metrics(advance_pt)));
+}
+
+static uint32_t count_flags(const GpuQuad* q, uint32_t n, uint32_t flags) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        count += q[i].flags == flags ? 1 : 0;
+    }
+    return count;
+}
+
+static uint32_t count_color(const GpuQuad* q, uint32_t n, uint32_t color) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        count += q[i].color == color ? 1 : 0;
+    }
+    return count;
+}
+
+static void test_er_view() {
+    CTFontRef font = menlo();
+    GlyphAtlas atlas;
+    CHECK(atlas.init(font, nullptr, 12, 2, 16));
+    CFRelease(font);
+    ErFixture f;
+    make_er_fixture(f, atlas.advance_pt());
+    const ErDiagram& d = f.diagram;
+
+    Arena arena;
+    CHECK(arena.reserve(kMaxQuadsPerPass * sizeof(GpuQuad)));
+    GpuQuad* quads = arena.alloc_array<GpuQuad>(kMaxQuadsPerPass);
+    CHECK(quads);
+
+    ErView view;
+    view.set_viewport({1280, 800, 2, 0, 0, 0});
+    CHECK(view.build(atlas, kNoBox, quads, kMaxQuadsPerPass) == 1);
+    view.set_diagram(&d);
+    const uint32_t n = view.build(atlas, kNoBox, quads, kMaxQuadsPerPass);
+    CHECK(n > 1 && finite_quads(quads, n));
+    // Crow's feet and the optional parent's circle need diagonal lines.
+    CHECK(count_flags(quads, n, kQuadLine) + count_flags(quads, n, kQuadLineRising) >= 10);
+    CHECK(count_flags(quads, n, kQuadGlyph) > 40);
+    CHECK(count_color(quads, n, rgba(0x4C, 0x8D, 0xF6)) == 0);
+
+    // The selected table gets an accent border and both its keys the accent colour.
+    const uint32_t orders = 2;
+    CHECK(f.model.entity(orders).name.len == 6 && memcmp(f.model.entity(orders).name.ptr, "orders", 6) == 0);
+    const uint32_t selected = view.build(atlas, orders, quads, kMaxQuadsPerPass);
+    CHECK(count_color(quads, selected, rgba(0x4C, 0x8D, 0xF6)) == 4);
+    CHECK(count_color(quads, selected, rgba(0x6F, 0xA6, 0xFF)) > 6);
+
+    // The diagram fits, so it does not scroll; hits follow the boxes.
+    view.scroll_by(1e6, 1e6);
+    CHECK(view.scroll_x() == 0 && view.scroll_y() == 0);
+    const ErBox& b = d.box(orders);
+    CHECK(view.box_at(float(b.x + b.w / 2), float(b.y + b.h / 2)) == orders);
+    CHECK(view.box_at(-1, 10) == kNoBox && view.box_at(float(d.width() + 1), 10) == kNoBox);
+
+    // A small pane scrolls a box into view and draws less.
+    view.set_viewport({160, 120, 2, 0, 0, 0});
+    view.scroll_to_box(1);
+    const ErBox& items = d.box(1);
+    CHECK(view.box_at(float(items.x - view.scroll_x() + 4), float(items.y - view.scroll_y() + 4)) == 1);
+    const uint32_t small = view.build(atlas, kNoBox, quads, kMaxQuadsPerPass);
+    CHECK(small < n && finite_quads(quads, small));
+    view.scroll_by(-1e6, -1e6);
+    CHECK(view.scroll_x() == 0 && view.scroll_y() == 0);
+    view.scroll_by(1e6, 1e6);
+    CHECK(view.scroll_x() == view.max_scroll_x() && view.scroll_y() == view.max_scroll_y());
+    CHECK(view.max_scroll_x() == d.width() - 160 && view.max_scroll_y() == d.height() - 120);
+
+    // A large diagram builds well under a millisecond.
+    view.set_viewport({1280, 800, 2, 0, 0, 0});
+    const uint64_t start = monotonic_ns();
+    uint32_t sink = 0;
+    for (int i = 0; i < 1000; ++i) {
+        view.scroll_to(i % 7, i % 5);
+        sink += view.build(atlas, i % 4, quads, kMaxQuadsPerPass);
+    }
+    const double us = double(monotonic_ns() - start) / 1000.0 / 1000.0;
+    printf("er view ok: %u quads, %.1f us per build\n", sink / 1000, us);
+    CHECK(us < 1000.0);
+}
+
+static void test_er_render(id<MTLDevice> device, id<MTLLibrary> library) {
+    CTFontRef font = menlo();
+    MetalRenderer renderer;
+    CHECK(renderer.init(device, library, MTLPixelFormatBGRA8Unorm, font, nullptr, 12, 2));
+    CFRelease(font);
+    ErFixture f;
+    make_er_fixture(f, renderer.atlas().advance_pt());
+    const ErDiagram& d = f.diagram;
+    const float scale = 2;
+    const uint32_t w = uint32_t(std::ceil(d.width() * scale)), h = uint32_t(std::ceil(d.height() * scale));
+    ErView view;
+    view.set_viewport({w / scale, h / scale, scale, 0, 0, 0});
+    view.set_diagram(&d);
+
+    id<MTLTexture> target = make_target(device, w, h);
+    Arena arena;
+    CHECK(arena.reserve(page_round_up(size_t(w) * h * 4 * 4)));
+    uint8_t* pixels = static_cast<uint8_t*>(arena.alloc(size_t(w) * h * 4));
+    CHECK(pixels);
+    PassSlot slot;
+    CHECK(renderer.begin_pass(&slot));
+    const uint32_t n = view.build(renderer.atlas(), 2, slot.quads, slot.capacity);
+    PassTarget pt = {};
+    pt.texture = target;
+    pt.clear = true;
+    pt.clear_rgba[3] = 1;
+    pt.wait_until_completed = true;
+    CHECK(renderer.end_pass(slot, n, pt));
+    renderer.wait_idle();
+    [target getBytes:pixels bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+
+    auto at = [&](double x_pt, double y_pt) {
+        const uint32_t x = uint32_t(std::floor(x_pt * scale)), y = uint32_t(std::floor(y_pt * scale));
+        return pixels + (size_t(y) * w + x) * 4;
+    };
+    auto is = [](const uint8_t* p, uint32_t color) {
+        return p[2] == (color & 0xFF) && p[1] == ((color >> 8) & 0xFF) && p[0] == ((color >> 16) & 0xFF);
+    };
+    const ErBox& customers = d.box(0);
+    CHECK(is(at(customers.x + customers.w / 2, customers.y + customers.h - 3), rgba(0x26, 0x28, 0x2E)));
+    CHECK(is(at(customers.x + customers.w - 3, customers.y + 3), rgba(0x2F, 0x32, 0x39)));
+    CHECK(is(at(customers.x + 0.25, customers.y + customers.h / 2), rgba(0x44, 0x48, 0x51)));
+    const ErBox& orders = d.box(2);
+    CHECK(is(at(orders.x + 0.25, orders.y + orders.h / 2), rgba(0x4C, 0x8D, 0xF6)));
+    CHECK(is(at(orders.x + 1.5, orders.y + orders.h / 2), rgba(0x4C, 0x8D, 0xF6)));
+    CHECK(is(at(4, 4), rgba(0x1E, 0x1F, 0x23)));
+
+    // The middle of every diagonal stroke is drawn, a few points beside it is not.
+    uint32_t diagonals = 0;
+    for (uint32_t i = 0; i < d.edge_count(); ++i) {
+        const ErEdge& e = d.edge(i);
+        for (uint32_t s = 0; s < e.segment_count; ++s) {
+            const ErSegment& g = d.segment(e.first_segment + s);
+            if (g.x0 == g.x1 || g.y0 == g.y1) {
+                continue;
+            }
+            ++diagonals;
+            const uint8_t* mid = at((g.x0 + g.x1) / 2, (g.y0 + g.y1) / 2);
+            CHECK(mid[2] > 0x1E + 30 && mid[0] > 0x23 + 30);
+        }
+    }
+    CHECK(diagonals >= 10);
+    const ErBox& items = d.box(1);
+    const double foot_x = items.x - d.metrics().mark / 2;
+    const double foot_y = items.y + d.metrics().header_h + d.metrics().row_h / 2;
+    CHECK(is(at(foot_x, foot_y - d.metrics().mark), rgba(0x1E, 0x1F, 0x23)));
+
+    char path[256];
+    snprintf(path, sizeof path, "%s/er_test.png", output_dir());
+    write_png(path, pixels, w * 4, 0, 0, w, h, arena);
+    printf("er render: %u quads, %u diagonal strokes, %s\n", n, diagonals, path);
+    renderer.shutdown();
+}
+
 static void test_metal(id<MTLDevice> device, id<MTLLibrary> library) {
     CTFontRef font = menlo();
     MetalRenderer renderer;
@@ -1236,12 +1463,14 @@ int main() {
     test_sidebar_layout();
     test_sidebar_chrome_hits();
     test_sidebar_view();
+    test_er_view();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CHECK(device);
     id<MTLLibrary> library = make_library(device);
     test_scale_switch(device, library);
     test_chrome_covers_grid(device, library);
     test_sidebar_render(device, library);
+    test_er_render(device, library);
     test_metal(device, library);
     printf("render_tests passed\n");
     return 0;
