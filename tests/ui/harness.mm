@@ -3148,6 +3148,14 @@ static void addDiagramExport(NSString* path, NSString* label) {
         }
         gWait = 0;
         expect(sheet && !sheet.attachedSheet, @"cancelling the save panel keeps the export sheet");
+        NSString* locked = [gDir stringByAppendingPathComponent:@"locked"];
+        mkdir(locked.fileSystemRepresentation, 0500);
+        const BOOL refused = !exportTo([locked stringByAppendingPathComponent:@"export.png"]);
+        chmod(locked.fileSystemRepresentation, 0700);
+        NSString* why = [control(@"export.status") stringValue];
+        expect(refused && sheetNamed(@"export.sheet") != nil &&
+                   [why isEqualToString:@"Could not write the file: Permission denied"],
+               [@"a folder it cannot write to keeps the sheet and says why: " stringByAppendingString:why]);
         expect(exportTo(png) && sheetNamed(@"export.sheet") == nil, @"exporting a PNG ends the sheet");
         NSBitmapImageRep* rep = (NSBitmapImageRep*)[NSBitmapImageRep imageRepWithContentsOfFile:png];
         NSString* size = [NSString stringWithFormat:@"%ld × %ld px", (long)rep.pixelsWide, (long)rep.pixelsHigh];
@@ -3158,6 +3166,8 @@ static void addDiagramExport(NSString* path, NSString* label) {
                    rep.colorSpace.colorSpaceModel == NSColorSpaceModelRGB && corner[0] == 0x1E && corner[1] == 0x1F &&
                    corner[2] == 0x23,
                [NSString stringWithFormat:@"the PNG has the diagram at 200%% in the tab's colours, at 144 dpi (%@)", size]);
+        expect([workspaceStatus() containsString:@" Exported export.png "],
+               [@"the status bar names the file: " stringByAppendingString:workspaceStatus()]);
         return YES;
     });
     NSArray<NSArray<NSString*>*>* formats = @[ @[ @"JPEG", @"jpg", @"Dark" ], @[ @"SVG", @"svg", @"Dark" ],
@@ -3165,7 +3175,21 @@ static void addDiagramExport(NSString* path, NSString* label) {
     for (NSArray<NSString*>* format in formats) {
         NSString* file = [gDir stringByAppendingPathComponent:[@"export." stringByAppendingString:format[1]]];
         add([@"open for " stringByAppendingString:format[0]], ^BOOL {
-            return choose(@"File", @"Export Diagram…");
+            if (![format[0] isEqualToString:@"JPEG"]) {
+                return choose(@"File", @"Export Diagram…");
+            }
+            rova::Session& session = rova::app().session;
+            session.diagram_view(session.active()).scroll_to(0, 0);
+            const rova::WorkspaceLayout layout = session.layout();
+            NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown,
+                                                            NSMakePoint(layout.results.x + 4, layout.results.y + 4), 1)];
+            [menu update];
+            const NSInteger i = [menu indexOfItemWithTitle:@"Export Diagram…"];
+            expect(i >= 0 && [menu itemAtIndex:i].enabled, @"the diagram's context menu offers Export Diagram…");
+            if (i >= 0) {
+                [menu performActionForItemAtIndex:i];
+            }
+            return YES;
         });
         add([@"export " stringByAppendingString:format[0]], ^BOOL {
             if (!sheetNamed(@"export.sheet") && !ticks(20)) {

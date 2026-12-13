@@ -148,6 +148,13 @@ bool write_diagram_file(const char* path, const ErDiagram& diagram, ErExportForm
         fail(error, error_cap, "The file name is too long");
         return false;
     }
+    // ImageIO and the PDF context give no reason when they cannot write, so the file is made here first.
+    const int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        fail_errno(error, error_cap, "Could not write the file", errno);
+        return false;
+    }
+    close(fd);
     bool ok = false;
     int code = 0;
     switch (format) {

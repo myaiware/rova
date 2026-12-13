@@ -376,6 +376,7 @@ NSPopUpButton* popup(NSArray<NSString*>* titles, NSString* identifier, id target
         _status.stringValue = utf8(error, strlen(error));
         return NO;
     }
+    app().session.set_query_note(_tab, [@"Exported " stringByAppendingString:path.lastPathComponent].UTF8String);
     [self close];
     return YES;
 }
