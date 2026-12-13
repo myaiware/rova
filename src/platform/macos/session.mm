@@ -1565,6 +1565,14 @@ uint32_t Session::tabs_with_pending_edits() const {
     return n;
 }
 
+uint32_t Session::tabs_applying_edits() const {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        n += applying_edits(query_order_[i]) ? 1 : 0;
+    }
+    return n;
+}
+
 bool Session::discard_edits(uint32_t index) {
     if (!is_table_tab(index) || query(index).applying) {
         return false;

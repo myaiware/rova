@@ -85,6 +85,7 @@ public:
     uint32_t pending_edits(uint32_t index) const;
     // Table tabs holding edits, for the quit question.
     uint32_t tabs_with_pending_edits() const;
+    uint32_t tabs_applying_edits() const;
     // Refused while the edits are being applied, since the worker reads their bytes.
     bool discard_edits(uint32_t index);
     // Writes the edits of a table tab in one transaction on its connection, then loads the rows again. A failed
@@ -207,6 +208,11 @@ public:
 private:
     // url holds the password of a server connection; it is wiped when the tab closes.
     struct QueryTab {
+        // An apply's worker reads these until the session below joins it, so they are destroyed after it.
+        EditSet edits;
+        // The UPDATE statements of an apply, released once it ended.
+        Arena batch;
+        EditBatch edit_batch;
         SqliteSession sqlite;
         PgSession pg;
         MysqlSession mysql;
@@ -229,11 +235,7 @@ private:
         char object[256] = {};
         char sort_column[256] = {};
         char filter[2048] = {};
-        EditSet edits;
         EditTarget target;
-        // The UPDATE statements of an apply, released once it ended.
-        Arena batch;
-        EditBatch edit_batch;
         bool applying = false;
         // bind_result ran for the rows on screen.
         bool target_checked = false;

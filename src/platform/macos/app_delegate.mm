@@ -521,6 +521,18 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
     Session& session = app().session;
     [_view endCellEdit:YES];
+    // Quitting now would race the COMMIT, so neither "discards" nor "applies" would be true.
+    const uint32_t applying = session.tabs_applying_edits();
+    if (applying > 0) {
+        NSAlert* alert = [[NSAlert alloc] init];
+        alert.messageText = applying == 1 ? @"A table tab is still applying its changes"
+                                          : [NSString stringWithFormat:@"%u table tabs are still applying their changes", applying];
+        alert.informativeText = @"Quit once they are written, or stop them with Stop Query (⌘.) in their tab.";
+        [alert addButtonWithTitle:@"OK"];
+        alert.window.identifier = @"edits.applying.alert";
+        [alert runModal];
+        return NSTerminateCancel;
+    }
     const uint32_t edited = session.tabs_with_pending_edits();
     if (edited > 0) {
         NSAlert* alert = [[NSAlert alloc] init];
