@@ -1661,7 +1661,7 @@ static Step answerQuit(NSString* message, NSString* info, NSArray<NSString*>* bu
         for (NSString* title in @[ @"Commit and Quit", @"Roll Back and Quit", @"Discard and Quit", @"Cancel" ]) {
             ok = ok && (buttonTitled(alert.contentView, title) != nil) == [buttons containsObject:title];
         }
-        expect(ok, what);
+        expect(ok && buttonTitled(alert.contentView, answer) != nil, what);
         if ([answer isEqualToString:@"Commit and Quit"] || [answer isEqualToString:@"Discard and Quit"]) {
             gVars[@"quit armed"] = @YES;
         }
@@ -2114,6 +2114,28 @@ static BOOL execSqlite(NSString* path, const char* sql) {
     sqlite3_free(error);
     sqlite3_close(db);
     return ok;
+}
+
+static sqlite3* gLockDb = nullptr;
+
+// Holds the write lock of the file on a connection of the harness until releaseWriteLock.
+static BOOL holdWriteLock(NSString* path) {
+    if (sqlite3_open_v2(path.fileSystemRepresentation, &gLockDb, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+        sqlite3_exec(gLockDb, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        return YES;
+    }
+    say(@"sqlite: %s", sqlite3_errmsg(gLockDb));
+    sqlite3_close(gLockDb);
+    gLockDb = nullptr;
+    return NO;
+}
+
+static void releaseWriteLock(void) {
+    if (gLockDb) {
+        sqlite3_exec(gLockDb, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(gLockDb);
+        gLockDb = nullptr;
+    }
 }
 
 static NSString* mysqlUrlWithDatabase(NSString* url, NSString* database) {
@@ -3188,6 +3210,42 @@ static void addEdit(void) {
         gWait = 0;
         expect(typeInCell(0, 1, @"Bao", @selector(insertNewline:)) && session.pending_edits(session.active()) == 1,
                @"an edit before closing the window");
+        expect(holdWriteLock(path), @"another connection takes the write lock");
+        return choose(@"Query", @"Apply Changes");
+    });
+    add(@"apply waits", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const BOOL waiting = session.applying_edits(session.active()) && session.query_running(session.active());
+        if (!waiting && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(waiting, @"the apply waits for the lock");
+        quitFromMenu();
+        return YES;
+    });
+    add(@"applying question", answerQuit(@"A table tab is still applying its changes",
+                                         @"Quit once they are written, or stop them with Stop Query (⌘.) in their tab.",
+                                         @[], @"OK", @"quitting while an apply runs refuses"));
+    add(@"stop apply", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(mainWindow().isVisible && session.applying_edits(session.active()), @"OK keeps Rova and the apply");
+        return choose(@"Query", @"Stop Query");
+    });
+    add(@"apply stopped", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const uint32_t active = session.active();
+        const BOOL stopped = !session.applying_edits(active) && !session.query_running(active);
+        if (!stopped && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        releaseWriteLock();
+        expect(stopped && [workspaceStatus() containsString:@"Stopped, no change was applied"] &&
+                   session.pending_edits(active) == 1,
+               [NSString stringWithFormat:@"Stop Query ends the wait and keeps the edit (%@)", workspaceStatus()]);
         later(^{
             [mainWindow() performClose:nil];
         });
