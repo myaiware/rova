@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "app_state.hpp"
+#include "render/hud.hpp"
 
 typedef BOOL (^Step)(void);
 typedef NSDictionary<NSString*, NSString*> Server;
@@ -235,6 +236,11 @@ static void shoot(NSWindow* window, NSString* name) {
     }
     const char* capture = getenv("ROVA_UI_CAPTURE");
     if (capture && !strcmp(capture, "1")) {
+        // A window behind other apps gets no display link ticks, so draw the frame the capture should show.
+        if ([window.contentView respondsToSelector:sel_registerName("renderMain:")]) {
+            ((void (*)(id, SEL, uint64_t))objc_msgSend)(window.contentView, sel_registerName("renderMain:"),
+                                                       rova::monotonic_ns());
+        }
         NSString* request = [gDir stringByAppendingPathComponent:@"shot.req"];
         NSString* ack = [gDir stringByAppendingPathComponent:@"shot.ack"];
         [[NSFileManager defaultManager] removeItemAtPath:ack error:nil];
@@ -1950,6 +1956,30 @@ static Step waitCatalog(NSString* what) {
     };
 }
 
+// Waits for the active table tab to load, then checks its label, its first column and its row count.
+static Step waitTableTab(NSString* object, NSString* column, uint64_t rows, NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const uint32_t active = session.active();
+        rova::TableStore& store = session.active_tab().store;
+        const rova::LoadState state = store.load_state();
+        const BOOL done = session.is_table_tab(active) && !session.query_running(active) &&
+                          (state == rova::LoadState::Done || state == rova::LoadState::Failed);
+        NSString* first = store.schema_ready() && store.column_count() > 0 ? viewText(store.column(0).name) : @"";
+        const BOOL match = done && [tabLabel(active) isEqualToString:object] && [first isEqualToString:column] &&
+                           store.row_count() == rows && state == rova::LoadState::Done;
+        if (!match && !ticks(done ? 20 : 200)) {
+            return NO;
+        }
+        gWait = 0;
+        say(@"table tab %@, column %@, %llu rows, %@", tabLabel(active), first,
+            (unsigned long long)store.row_count(), workspaceStatus());
+        expect(match, what);
+        return YES;
+    };
+}
+
 // Waits for the database tab to load, then checks the end of its label, its first column and its row count.
 static Step waitDatabaseTab(NSString* label, NSString* column, uint64_t rows, NSString* what) {
     return ^BOOL {
@@ -2035,7 +2065,6 @@ static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
     ];
     NSString* drop = [NSString stringWithFormat:@"DROP %@ %@%@", mysql ? @"DATABASE" : @"SCHEMA", quoted,
                                                 mysql ? @"" : @" CASCADE"];
-    NSString* select = [NSString stringWithFormat:@"SELECT * FROM %@.%@", quoted, mysql ? @"`people`" : @"\"people\""];
     NSString* tabKey = [name stringByAppendingString:@" query tab"];
     BOOL (^open)(NSString*) = ^BOOL(NSString* target) {
         rova::Session& session = rova::app().session;
@@ -2108,11 +2137,11 @@ static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
     }
     add([name stringByAppendingString:@" double click"], clickNode(people, NO, 2, @"the people row"));
     add([name stringByAppendingString:@" opened"],
-        waitDatabaseTab(@" › people", @"id", 2, [name stringByAppendingString:@" double click runs the table"]));
+        waitTableTab(@"people", @"id", 2, [name stringByAppendingString:@" double click opens the table in its tab"]));
     add([name stringByAppendingString:@" select"], ^BOOL {
         rova::Session& session = rova::app().session;
-        expect([viewText(session.server_sql()) isEqualToString:select],
-               [NSString stringWithFormat:@"the database tab runs %@ (%@)", select, viewText(session.server_sql())]);
+        expect([workspaceStatus() containsString:@" › people"],
+               [NSString stringWithFormat:@"the status names the table (%@)", workspaceStatus()]);
         shoot(mainWindow(), [NSString stringWithFormat:@"23_%@", name]);
         session.select_tab([gVars[tabKey] unsignedIntValue]);
         ((void (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("syncWorkspace"));
@@ -2186,7 +2215,7 @@ static void addBrowse(void) {
         return YES;
     });
     add(@"double click", clickNode(tableNamed(@"people"), NO, 2, @"the people row"));
-    add(@"opened", waitDatabaseTab(@"browse.db › people", @"id", 3, @"a double click opens the table"));
+    add(@"opened", waitTableTab(@"people", @"id", 3, @"a double click opens the table in a tab of its own"));
     add(@"triangle", clickNode(tableNamed(@"people"), YES, 1, @"the people triangle"));
     add(@"columns", waitSidebar(@"Tables 2, notes, people, id INTEGER *, name TEXT, city TEXT", @"people",
                                 @"the triangle shows the columns with their types and the key"));
@@ -2199,7 +2228,7 @@ static void addBrowse(void) {
     add(@"up", press(NSUpArrowFunctionKey, 126, @selector(moveUp:)));
     add(@"on notes", waitSidebar(nil, @"notes", @"↑ moves up a row"));
     add(@"return", press('\r', 36, @selector(insertNewline:)));
-    add(@"notes opened", waitDatabaseTab(@"browse.db › notes", @"id", 0, @"Return opens the selected table"));
+    add(@"notes opened", waitTableTab(@"notes", @"id", 0, @"Return opens the selected table"));
     add(@"type", ^BOOL {
         rova::Session& session = rova::app().session;
         [gridView() insertText:@"PEO" replacementRange:NSMakeRange(NSNotFound, 0)];
@@ -2263,7 +2292,12 @@ static void addBrowse(void) {
         }
         return YES;
     });
-    add(@"opened from the menu", waitDatabaseTab(@"browse.db › people", @"id", 3, @"Open in the context menu opens the table"));
+    add(@"opened from the menu", waitTableTab(@"people", @"id", 3, @"Open in the context menu selects the tab of the table"));
+    add(@"no second tab", ^BOOL {
+        expect(rova::app().session.visible_tab_count() == 4,
+               [NSString stringWithFormat:@"a table opens once (%u tabs)", rova::app().session.visible_tab_count()]);
+        return YES;
+    });
     add(@"new objects", ^BOOL {
         expect(execSqlite(path, "CREATE TABLE Zeta (k INTEGER PRIMARY KEY); "
                                 "CREATE VIEW adults AS SELECT name FROM people WHERE id > 1"),
@@ -2274,16 +2308,20 @@ static void addBrowse(void) {
     add(@"new tree", ^BOOL {
         expect([sidebarText() isEqualToString:@"Tables 3, notes, people, Zeta, Views 1, adults"],
                [@"the new objects show, sorted as Next Table steps: " stringByAppendingString:sidebarText()]);
-        expect([sidebarSelection() isEqualToString:@"people"], @"the shown table stays selected");
+        expect([sidebarSelection() isEqualToString:@"people"], @"the selected table stays selected");
         return YES;
     });
     add(@"open new table", clickNode(tableNamed(@"Zeta"), NO, 2, @"the Zeta row"));
-    add(@"new table opened", waitDatabaseTab(@"browse.db › Zeta", @"k", 0, @"a table created after the file was opened opens too"));
-    add(@"next table", ^BOOL {
+    add(@"new table opened", waitTableTab(@"Zeta", @"k", 0, @"a table created after the file was opened opens too"));
+    add(@"pick notes", clickNode(tableNamed(@"notes"), NO, 1, @"the notes row"));
+    add(@"database tab", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.select_tab(rova::kDatabaseTab);
+        ((void (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("syncWorkspace"));
         return menuAction(@"Query", @"Next Table");
     });
-    add(@"stepped", waitDatabaseTab(@"browse.db › adults", @"name", 2, @"Next Table goes on to the view"));
-    add(@"stepped selection", waitSidebar(nil, @"adults", @"the sidebar selection follows Next Table"));
+    add(@"stepped", waitDatabaseTab(@"browse.db › people", @"id", 3, @"Next Table steps the database tab"));
+    add(@"stepped selection", waitSidebar(nil, @"people", @"the sidebar selection follows Next Table"));
     add(@"drop objects", ^BOOL {
         expect(execSqlite(path, "DROP VIEW adults; DROP TABLE Zeta"), @"another connection drops them again");
         return menuAction(@"View", @"Refresh Objects");
@@ -2343,6 +2381,293 @@ static void addBrowse(void) {
     if (my && *my) {
         addServerBrowse(@"mysql", YES, @(my));
     }
+}
+
+static NSTextField* filterField(void) {
+    for (NSView* view in gridView().subviews) {
+        if ([view.identifier isEqualToString:@"table.filter"] && [view isKindOfClass:[NSTextField class]]) {
+            return (NSTextField*)view;
+        }
+    }
+    return nil;
+}
+
+// Types a filter into the field of the active table tab and ends it with a command of its field editor, such as
+// insertNewline: for Return or cancelOperation: for Esc; text nil keeps what the field holds.
+static Step filterCommand(NSString* text, SEL command) {
+    return ^BOOL {
+        NSTextField* field = filterField();
+        if (!field || field.hidden) {
+            expect(NO, @"the table tab shows its filter field");
+            return YES;
+        }
+        [mainWindow() makeFirstResponder:field];
+        if (text) {
+            field.stringValue = text;
+        }
+        NSText* editor = field.currentEditor;
+        expect(editor != nil, @"the filter field takes the keyboard");
+        [editor doCommandBySelector:command];
+        return YES;
+    };
+}
+
+// Clicks the header of a column of the active grid, at a point the grid itself maps to that column.
+static Step clickHeader(uint32_t col) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        rova::GridView& grid = session.active_grid();
+        const rova::WorkspaceLayout layout = session.layout();
+        const float top = grid.viewport().top_inset_pt;
+        for (float x = 0; x < grid.viewport().width_pt; x += 2) {
+            uint64_t row = 0;
+            uint32_t at = 0;
+            if (grid.hit_test_cell(x, top + rova::kHeaderHeightPt + 0.5f, &row, &at) && at == col) {
+                const NSPoint point = NSMakePoint(layout.results.x + x + 4, layout.results.y + top + rova::kHeaderHeightPt / 2);
+                [gridView() mouseDown:mouseAt(NSEventTypeLeftMouseDown, point, 1)];
+                [gridView() mouseUp:mouseAt(NSEventTypeLeftMouseUp, point, 1)];
+                return YES;
+            }
+        }
+        expect(NO, [NSString stringWithFormat:@"a header for column %u", col]);
+        return YES;
+    };
+}
+
+// Waits about 1 s for the active tab to load, then checks the first column of its rows in order.
+static Step waitIds(NSString* ids, NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        rova::TableStore& store = session.active_tab().store;
+        const BOOL done = !session.query_running(session.active()) && store.load_state() == rova::LoadState::Done;
+        NSMutableArray<NSString*>* got = [NSMutableArray array];
+        for (uint64_t r = 0; done && r < store.row_count(); r++) {
+            [got addObject:viewText(store.cell(r, 0).text)];
+        }
+        NSString* text = [got componentsJoinedByString:@","];
+        const BOOL match = done && [text isEqualToString:ids];
+        if (!match && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(match, [NSString stringWithFormat:@"%@ (%@; %@)", what, text, workspaceStatus()]);
+        return YES;
+    };
+}
+
+static NSString* gridCopy(NSInteger what) {
+    return ((NSString * (*)(id, SEL, NSInteger)) objc_msgSend)(gridView(), sel_registerName("gridCopyText:"), what);
+}
+
+// A table tab on a copy of the SQLite file: the header sorts, the filter field filters, rows copy, the menu reloads
+// and closes it.
+static void addTable(void) {
+    NSString* path = [gDir stringByAppendingPathComponent:@"table.db"];
+    add(@"open sqlite", ^BOOL {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        expect([[NSFileManager defaultManager] copyItemAtPath:@(getenv("ROVA_UI_SQLITE") ?: "") toPath:path error:nil],
+               @"a copy of the SQLite file");
+        expect(rova::app().session.open_sqlite(path.fileSystemRepresentation, nullptr), @"the SQLite file opens");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return YES;
+    });
+    add(@"catalog", waitCatalog(@"the sidebar reads the objects"));
+    add(@"open people", clickNode(tableNamed(@"people"), NO, 2, @"the people row"));
+    add(@"people", waitTableTab(@"people", @"id", 3, @"a double click opens a table tab"));
+    add(@"bar", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const rova::WorkspaceLayout layout = session.layout();
+        NSTextField* field = filterField();
+        expect(field && !field.hidden && NSMinY(field.frame) >= layout.results.y &&
+                   NSMaxY(field.frame) <= layout.results.y + rova::kTableBarHeightPt,
+               @"the filter field sits in the bar above the grid");
+        expect(!queryEditor() || queryEditor().enclosingScrollView.hidden, @"a table tab has no editor");
+        expect(menuEnabled(@"Query", @"Reload Table") && menuEnabled(@"File", @"Close Tab"),
+               @"the menus offer Reload Table and Close Tab");
+        expect(mainWindow().firstResponder == gridView(), @"the grid has the keyboard");
+        expect([workspaceStatus() hasPrefix:@"table.db › people · 3 rows"],
+               [NSString stringWithFormat:@"the status names the file and the table (%@)", workspaceStatus()]);
+        shoot(mainWindow(), @"30_table");
+        return YES;
+    });
+    add(@"sort", clickHeader(1));
+    add(@"ascending", waitIds(@"3,1,2", @"a header click sorts by that column"));
+    add(@"sort again", clickHeader(1));
+    add(@"descending", waitIds(@"2,1,3", @"a second click sorts the other way"));
+    add(@"sort status", ^BOOL {
+        expect([workspaceStatus() containsString:@"by name ↓"],
+               [NSString stringWithFormat:@"the status shows the order (%@)", workspaceStatus()]);
+        return YES;
+    });
+    add(@"sort off", clickHeader(1));
+    add(@"unsorted", waitIds(@"1,2,3", @"a third click goes back to the order of the table"));
+    add(@"filter", filterCommand(@"id > 1 -- adults", @selector(insertNewline:)));
+    add(@"filtered", waitIds(@"2,3", @"Return in the filter field applies it, a trailing comment included"));
+    add(@"filtered status", ^BOOL {
+        expect([workspaceStatus() containsString:@"2 rows · filtered"],
+               [NSString stringWithFormat:@"the status says the rows are filtered (%@)", workspaceStatus()]);
+        return YES;
+    });
+    add(@"sort filtered", clickHeader(2));
+    add(@"filtered and sorted", waitIds(@"3,2", @"sorting keeps the filter (by bytes, Huế before Đà Nẵng)"));
+    add(@"second statement", filterCommand(@"id = 1; DROP TABLE people", @selector(insertNewline:)));
+    add(@"refused", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([workspaceStatus() containsString:@"one condition"] && session.active_tab().store.row_count() == 2,
+               [NSString stringWithFormat:@"a filter with a second statement does not run (%@)", workspaceStatus()]);
+        expect(execSqlite(path, "SELECT 1 FROM people"), @"the people table is still there");
+        return YES;
+    });
+    add(@"bad filter", filterCommand(@"id >", @selector(insertNewline:)));
+    add(@"bad filter error", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const BOOL failed = !session.query_running(session.active()) &&
+                            session.active_tab().store.load_state() == rova::LoadState::Failed;
+        if (!failed && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        NSString* placeholder = viewText(session.workspace_chrome().placeholder);
+        expect(failed && [placeholder containsString:@"syntax error"] && !session.shows_grid() &&
+                   [workspaceStatus() containsString:@"syntax error"],
+               [NSString stringWithFormat:@"a bad filter shows its error in place of the rows (%@)", placeholder]);
+        shoot(mainWindow(), @"31_table_error");
+        return YES;
+    });
+    add(@"esc", filterCommand(nil, @selector(cancelOperation:)));
+    add(@"all again", waitIds(@"3,1,2", @"Esc clears the filter and shows every row, still sorted by city"));
+    add(@"esc again", ^BOOL {
+        filterCommand(nil, @selector(cancelOperation:))();
+        expect(mainWindow().firstResponder == gridView(), @"Esc in an empty field hands the keyboard to the grid");
+        return YES;
+    });
+    add(@"find", ^BOOL {
+        if (NSApp.keyWindow == mainWindow()) {
+            return menuAction(@"Edit", @"Find…");
+        }
+        // Without a key window AppKit finds no target for the item, so the grid gets it directly.
+        NSMenuItem* item = [[NSApp.mainMenu itemWithTitle:@"Edit"].submenu itemWithTitle:@"Find…"];
+        expect([(id<NSMenuItemValidation>)gridView() validateMenuItem:item], @"the grid offers Find in a table tab");
+        ((void (*)(id, SEL, id))objc_msgSend)(gridView(), @selector(performTextFinderAction:), item);
+        return YES;
+    });
+    add(@"tab", ^BOOL {
+        NSTextField* field = filterField();
+        expect(field.currentEditor != nil && mainWindow().firstResponder == field.currentEditor,
+               @"Find gives the filter field the keyboard");
+        return filterCommand(nil, @selector(insertTab:))();
+    });
+    add(@"copy", ^BOOL {
+        expect(mainWindow().firstResponder == gridView(), @"Tab hands the keyboard back to the grid");
+        rova::Session& session = rova::app().session;
+        expect(filterField().stringValue.length == 0, @"Esc empties the field");
+        session.active_grid().set_cursor(1, 2);
+        expect([gridCopy(0) isEqualToString:@"Hà Nội"], [@"Copy takes the cell: " stringByAppendingString:gridCopy(0) ?: @"nil"]);
+        expect([gridCopy(1) isEqualToString:@"1\tLan\tHà Nội"], [@"Copy Row takes the row as TSV: " stringByAppendingString:gridCopy(1) ?: @"nil"]);
+        expect([gridCopy(2) isEqualToString:@"INSERT INTO \"people\" (\"id\", \"name\", \"city\") VALUES (1, 'Lan', 'Hà Nội');"],
+               [@"Copy Row as INSERT: " stringByAppendingString:gridCopy(2) ?: @"nil"]);
+        const uint64_t rows = session.active_tab().store.row_count();
+        expect(!menuEnabled(@"Query", @"Begin Transaction") &&
+                   !session.run_transaction_command(session.active(), rova::TxCommand::Begin) &&
+                   !session.has_open_transaction(session.active()) && session.active_tab().store.row_count() == rows &&
+                   rows == 3,
+               @"a table tab offers no transaction, so its rows stay");
+        return YES;
+    });
+    add(@"grid menu", ^BOOL {
+        rova::Session& session = rova::app().session;
+        rova::GridView& grid = session.active_grid();
+        const rova::WorkspaceLayout layout = session.layout();
+        const float top = grid.viewport().top_inset_pt;
+        NSPoint point = NSZeroPoint;
+        for (float x = 0; x < grid.viewport().width_pt; x += 2) {
+            uint64_t row = 0;
+            uint32_t col = 0;
+            if (grid.hit_test_cell(x, top + rova::kHeaderHeightPt + rova::kRowHeightPt * 1.5f, &row, &col) && col == 1) {
+                point = NSMakePoint(layout.results.x + x + 4, layout.results.y + top + rova::kHeaderHeightPt + rova::kRowHeightPt * 1.5f);
+                break;
+            }
+        }
+        NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
+        NSArray<NSString*>* titles = [menu.itemArray valueForKey:@"title"];
+        expect([titles isEqualToArray:@[ @"Copy", @"Copy Row", @"Copy Row as INSERT" ]] && grid.cursor_row() == 1 &&
+                   grid.cursor_col() == 1,
+               [@"a right click on a cell selects it and offers to copy: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        return YES;
+    });
+    add(@"open notes", clickNode(tableNamed(@"notes"), NO, 2, @"the notes row"));
+    add(@"notes", waitTableTab(@"notes", @"id", 0, @"a second table opens in a tab of its own"));
+    add(@"type", ^BOOL {
+        NSTextField* field = filterField();
+        [mainWindow() makeFirstResponder:field];
+        field.stringValue = @"body IS NULL";
+        expect(field.currentEditor != nil, @"the notes filter field takes the keyboard");
+        return menuAction(@"Window", @"Show Previous Tab");
+    });
+    add(@"switched", ^BOOL {
+        rova::Session& session = rova::app().session;
+        NSTextField* field = filterField();
+        expect([tabLabel(session.active()) isEqualToString:@"people"] && field.currentEditor == nil &&
+                   field.stringValue.length == 0 && mainWindow().firstResponder == gridView(),
+               [NSString stringWithFormat:@"a tab switch ends the edit and shows the filter of people (%@)",
+                                          field.stringValue]);
+        return menuAction(@"Window", @"Show Next Tab");
+    });
+    add(@"back", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([tabLabel(session.active()) isEqualToString:@"notes"] && filterField().stringValue.length == 0 &&
+                   session.table_filter(session.active()).len == 0,
+               @"the typed text never became the filter of notes");
+        return menuAction(@"File", @"Close Tab");
+    });
+    add(@"reload", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([tabLabel(session.active()) isEqualToString:@"people"], @"closing notes selects people again");
+        expect(execSqlite(path, "INSERT INTO people VALUES (4, 'Bao', 'Vinh')"), @"another connection adds a row");
+        return menuAction(@"Query", @"Reload Table");
+    });
+    add(@"reloaded", waitIds(@"3,1,4,2", @"Reload Table reads the rows again"));
+    // About a second of work on SQLite, which leaves only id 2.
+    add(@"slow filter", filterCommand(@"id IN (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE "
+                                      @"x < 6000000) SELECT count(*) - 5999998 FROM c)",
+                                      @selector(insertNewline:)));
+    add(@"reload while running", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.query_running(session.active()), @"the slow filter still runs");
+        return menuAction(@"Query", @"Reload Table");
+    });
+    add(@"rerun", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        rova::TableStore& store = session.active_tab().store;
+        const BOOL done = !session.query_running(session.active()) && store.load_state() == rova::LoadState::Done &&
+                          store.row_count() == 1;
+        if (!done && !ticks(200)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(done && [viewText(store.cell(0, 0).text) isEqualToString:@"2"],
+               [NSString stringWithFormat:@"Reload Table during a run stops it and runs it again (%@)",
+                                          workspaceStatus()]);
+        return YES;
+    });
+    add(@"clear slow filter", filterCommand(nil, @selector(cancelOperation:)));
+    add(@"all after rerun", waitIds(@"3,1,4,2", @"Esc shows every row again"));
+    add(@"again", clickNode(tableNamed(@"people"), NO, 2, @"the people row"));
+    add(@"same tab", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.is_table_tab(session.active()) && session.visible_tab_count() == 3,
+               [NSString stringWithFormat:@"opening it again selects its tab (%u tabs)", session.visible_tab_count()]);
+        return menuAction(@"File", @"Close Tab");
+    });
+    add(@"closed", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.visible_tab_count() == 2 && !session.is_table_tab(session.active()) && filterField().hidden,
+               @"Close Tab closes the table tab and its filter field");
+        return menuAction(@"File", @"Close Database");
+    });
 }
 
 // Removes what failed runs left under the scratch service; it fails instead of showing a Keychain prompt.
@@ -2434,6 +2759,8 @@ static BOOL buildScenario(NSString* which) {
         addQuit();
     } else if ([which isEqualToString:@"browse"]) {
         addBrowse();
+    } else if ([which isEqualToString:@"table"]) {
+        addTable();
     } else if ([which isEqualToString:@"cleanup"]) {
         addCleanup();
     } else {

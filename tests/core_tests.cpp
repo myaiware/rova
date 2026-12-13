@@ -8,6 +8,7 @@
 #include "db/mysql_source.hpp"
 #include "db/pg_session.hpp"
 #include "db/pg_source.hpp"
+#include "db/row_format.hpp"
 #include "db/sql_lexer.hpp"
 #include "db/sqlite_session.hpp"
 #include "db/sqlite_source.hpp"
@@ -1468,6 +1469,197 @@ static void test_sql_lexer() {
     }
 }
 
+// ---- copy formats ----
+
+static bool same_cells(TableStore& a, TableStore& b) {
+    if (a.column_count() != b.column_count() || a.row_count() != b.row_count()) {
+        return false;
+    }
+    for (uint64_t r = 0; r < a.row_count(); r++) {
+        for (uint32_t c = 0; c < a.column_count(); c++) {
+            const Cell x = a.cell(r, c);
+            const Cell y = b.cell(r, c);
+            if (x.kind != y.kind || x.text.len != y.text.len ||
+                (x.text.len > 0 && std::memcmp(x.text.ptr, y.text.ptr, x.text.len) != 0)) {
+                std::fprintf(stderr, "copy: row %llu column %u differs\n", static_cast<unsigned long long>(r), c);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Reads the row the setup inserted, runs the INSERT copied from it in place of that row and reads it again.
+template <class Session>
+static void check_insert_roundtrip(Session& s, SqlDialect dialect, const char* schema, const char* create,
+                                   const char* insert, const char* expect = nullptr) {
+    char sql[1024];
+    TableStore first;
+    TableStore second;
+    TableStore scratch;
+    auto run = [&](const char* text, TableStore* store) {
+        return session_run(s, text, store) && store->load_state() == LoadState::Done;
+    };
+    std::snprintf(sql, sizeof sql, create, schema);
+    CHECK(run(sql, &scratch));
+    std::snprintf(sql, sizeof sql, insert, schema);
+    CHECK(run(sql, &scratch));
+    char select[256];
+    uint32_t len = 0;
+    const StrView schema_view{schema, static_cast<uint32_t>(std::strlen(schema))};
+    CHECK(select_all_sql(dialect, schema_view, StrView{"t", 1}, select, sizeof select, &len));
+    CHECK(run(select, &first) && first.row_count() == 1);
+    Arena out;
+    StrView copied{};
+    CHECK(copy_row_insert(dialect, first, 0, schema_view, StrView{"t", 1}, out, &copied));
+    std::snprintf(sql, sizeof sql, "DELETE FROM %s%st", schema, schema[0] ? "." : "");
+    CHECK(run(sql, &scratch));
+    CHECK(copied.len < sizeof sql);
+    std::memcpy(sql, copied.ptr, copied.len);
+    sql[copied.len] = 0;
+    CHECK(expect == nullptr || std::strstr(sql, expect) != nullptr);
+    if (!run(sql, &scratch)) {
+        std::fprintf(stderr, "copy: %s\n%.*s\n", sql, static_cast<int>(scratch.status_message().len),
+                     scratch.status_message().ptr);
+        CHECK(false);
+    }
+    CHECK(run(select, &second) && same_cells(first, second));
+}
+
+static void test_row_format() {
+    TableStore t;
+    CHECK(t.begin_materialized(6));
+    const char* names[] = {"id", "na\"me", "price", "note", "data", "gone"};
+    const CellKind kinds[] = {CellKind::Integer, CellKind::Text, CellKind::Real,
+                              CellKind::Text,    CellKind::Blob, CellKind::Text};
+    for (uint32_t c = 0; c < 6; c++) {
+        t.set_column(c, StrView{names[c], static_cast<uint32_t>(std::strlen(names[c]))}, kinds[c], 8);
+    }
+    t.publish_schema();
+    CellSlice* row = t.append_row();
+    CHECK(row != nullptr);
+    if (row != nullptr) {
+        CHECK(put_text(t, &row[0], "42", CellKind::Integer));
+        CHECK(put_text(t, &row[1], "it's a \\ \"test\"", CellKind::Text));
+        CHECK(put_text(t, &row[2], "NaN", CellKind::Real));
+        CHECK(put_text(t, &row[3], "a\tb\nc", CellKind::Text));
+        uint32_t off = 0;
+        char* bytes = t.alloc_bytes(3, &off);
+        CHECK(bytes != nullptr);
+        if (bytes != nullptr) {
+            bytes[0] = 0;
+            bytes[1] = static_cast<char>(0xFF);
+            bytes[2] = 'A';
+            row[4] = make_cell(off, 3, CellKind::Blob);
+        }
+        row[5] = make_cell(0, 0, CellKind::Null);
+    }
+    CellSlice* second = t.append_row();
+    CHECK(second != nullptr);
+    if (second != nullptr) {
+        CHECK(put_text(t, &second[0], "-1.5e-3", CellKind::Integer));
+        CHECK(put_text(t, &second[1], "", CellKind::Text));
+        CHECK(put_text(t, &second[2], "1e", CellKind::Real));
+        uint32_t off = 0;
+        char* bytes = t.alloc_bytes(3, &off);
+        CHECK(bytes != nullptr);
+        if (bytes != nullptr) {
+            std::memcpy(bytes, "a\0b", 3);
+            second[3] = make_cell(off, 3, CellKind::Text);
+        }
+        second[4] = make_cell(0, 0, CellKind::Null);
+        second[5] = make_cell(0, 0, CellKind::Null);
+    }
+    t.publish_rows();
+    t.finish(LoadState::Done, StrView{"", 0});
+
+    Arena out;
+    StrView text{};
+    CHECK(copy_cell_text(t, 0, 1, out, &text) && eq(text, "it's a \\ \"test\""));
+    CHECK(copy_cell_text(t, 0, 4, out, &text) && eq(text, "0x00ff41"));
+    CHECK(copy_cell_text(t, 0, 5, out, &text) && text.len == 0 && text.ptr != nullptr);
+    CHECK(!copy_cell_text(t, 2, 0, out, &text) && !copy_cell_text(t, 0, 6, out, &text));
+    CHECK(copy_row_tsv(t, 0, out, &text) &&
+          eq(text, "42\t\"it's a \\ \"\"test\"\"\"\tNaN\t\"a\tb\nc\"\t0x00ff41\t"));
+    CHECK(!copy_row_tsv(t, 2, out, &text));
+    CHECK(copy_row_insert(SqlDialect::Postgres, t, 0, StrView{"s", 1}, StrView{"t", 1}, out, &text));
+    CHECK(eq(text, "INSERT INTO \"s\".\"t\" (\"id\", \"na\"\"me\", \"price\", \"note\", \"data\", \"gone\") VALUES "
+                   "(42, 'it''s a \\ \"test\"', 'NaN', 'a\tb\nc', '\\x00ff41', NULL);"));
+    CHECK(copy_row_insert(SqlDialect::Mysql, t, 0, StrView{"s", 1}, StrView{"t", 1}, out, &text));
+    CHECK(eq(text, "INSERT INTO `s`.`t` (`id`, `na\"me`, `price`, `note`, `data`, `gone`) VALUES "
+                   "(42, 'it''s a \\\\ \"test\"', 'NaN', 'a\tb\nc', X'00ff41', NULL);"));
+    CHECK(copy_row_insert(SqlDialect::Sqlite, t, 1, StrView{"", 0}, StrView{"t", 1}, out, &text));
+    CHECK(eq(text, "INSERT INTO \"t\" (\"id\", \"na\"\"me\", \"price\", \"note\", \"data\", \"gone\") VALUES "
+                   "(-1.5e-3, '', '1e', CAST(X'610062' AS TEXT), NULL, NULL);"));
+    static const char kMysqlTail[] = "'1e', 'a\\0b', NULL, NULL);";
+    CHECK(copy_row_insert(SqlDialect::Mysql, t, 1, StrView{"", 0}, StrView{"t", 1}, out, &text) &&
+          text.len > sizeof kMysqlTail &&
+          std::memcmp(text.ptr + text.len - (sizeof kMysqlTail - 1), kMysqlTail, sizeof kMysqlTail - 1) == 0);
+
+    const char* tmp = std::getenv("TMPDIR");
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/rova_row_format_%d.db", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp",
+                  static_cast<int>(getpid()));
+    unlink(path);
+    sqlite3* created = nullptr;
+    CHECK(sqlite3_open_v2(path, &created, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+    sqlite3_close(created);
+    {
+        SqliteSession s;
+        CHECK(s.open(path));
+        check_insert_roundtrip(s, SqlDialect::Sqlite, "",
+                               "CREATE TABLE %st (id INTEGER, name TEXT, price REAL, note TEXT, data BLOB, gone TEXT, "
+                               "zero TEXT)",
+                               "INSERT INTO %st VALUES (42, 'it''s a \\ \"test\"', 1.5e-3, 'a' || char(9) || 'b' || "
+                               "char(10) || 'c', X'00ff41', NULL, 'a' || char(0) || 'b')",
+                               "CAST(X'610062' AS TEXT)");
+        s.close();
+    }
+    unlink(path);
+
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (PgSession::available() && conninfo != nullptr && *conninfo != '\0') {
+        char schema[64];
+        std::snprintf(schema, sizeof schema, "rova_copy_%d", static_cast<int>(getpid()));
+        char sql[256];
+        PgSession s;
+        TableStore store;
+        CHECK(s.open(conninfo));
+        std::snprintf(sql, sizeof sql, "CREATE SCHEMA %s", schema);
+        CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+        check_insert_roundtrip(s, SqlDialect::Postgres, schema,
+                               "CREATE TABLE %s.t (id int, name text, price float8, note text, data bytea, gone text)",
+                               "INSERT INTO %s.t VALUES (42, 'it''s a \\ \"test\"', 'NaN', E'a\\tb\\nc', "
+                               "'\\x00ff41', NULL)");
+        std::snprintf(sql, sizeof sql, "DROP SCHEMA %s CASCADE", schema);
+        CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+        s.close();
+    } else {
+        std::printf("pg copy: skipped\n");
+    }
+
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (MysqlSession::available() && url != nullptr && *url != '\0') {
+        char db[64];
+        std::snprintf(db, sizeof db, "rova_copy_%d", static_cast<int>(getpid()));
+        char sql[256];
+        MysqlSession s;
+        TableStore store;
+        CHECK(s.open(url));
+        std::snprintf(sql, sizeof sql, "CREATE DATABASE %s", db);
+        CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+        check_insert_roundtrip(s, SqlDialect::Mysql, db,
+                               "CREATE TABLE %s.t (id int, name text, price double, note text, data blob, gone text)",
+                               "INSERT INTO %s.t VALUES (42, 'it''s a \\\\ \"test\"', 1.5e-3, 'a\\tb\\nc', X'00ff41', "
+                               "NULL)");
+        std::snprintf(sql, sizeof sql, "DROP DATABASE %s", db);
+        CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+        s.close();
+    } else {
+        std::printf("mysql copy: skipped\n");
+    }
+}
+
 // ---- schema browser ----
 
 // nullptr stands for SQL NULL.
@@ -1660,6 +1852,53 @@ static void test_catalog_sql() {
     CHECK(!select_all_sql(SqlDialect::Sqlite, StrView{"", 0}, StrView{"orders", 6}, sql, 20, &len));
     CHECK(!select_all_sql(SqlDialect::Postgres, StrView{"schema", 6}, StrView{"t", 1}, sql, 24, &len));
     CHECK(select_all_sql(SqlDialect::Postgres, StrView{"schema", 6}, StrView{"t", 1}, sql, 27, &len) && len == 26);
+
+    auto sv = [](const char* text) { return StrView{text, static_cast<uint32_t>(std::strlen(text))}; };
+    CHECK(check_table_condition(SqlDialect::Postgres, sv("")) == TableCondition::Blank);
+    CHECK(check_table_condition(SqlDialect::Postgres, StrView{nullptr, 0}) == TableCondition::Blank);
+    CHECK(check_table_condition(SqlDialect::Postgres, sv("  -- all rows\n /* none */ ")) == TableCondition::Blank);
+    CHECK(check_table_condition(SqlDialect::Postgres, sv("id > 2 -- note")) == TableCondition::Single);
+    CHECK(check_table_condition(SqlDialect::Postgres, sv("name = 'a;b'")) == TableCondition::Single);
+    CHECK(check_table_condition(SqlDialect::Postgres, sv("body = $x$;$x$")) == TableCondition::Single);
+    CHECK(check_table_condition(SqlDialect::Mysql, sv("`a;b` = 1 /* ; */")) == TableCondition::Single);
+    CHECK(check_table_condition(SqlDialect::Postgres, sv("id = 1;")) == TableCondition::SecondStatement);
+    CHECK(check_table_condition(SqlDialect::Sqlite, sv("1; DROP TABLE t")) == TableCondition::SecondStatement);
+
+    CHECK(table_query_sql(SqlDialect::Postgres, sv("s"), sv("t"), sv("a = 1 -- x"), sv("na\"me"), true, sql,
+                          sizeof sql, &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM \"s\".\"t\" WHERE (a = 1 -- x\n) ORDER BY \"na\"\"me\" DESC") == 0 &&
+          len == std::strlen(sql));
+    CHECK(table_query_sql(SqlDialect::Mysql, sv("db"), sv("t"), sv(""), sv("id"), false, sql, sizeof sql, &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM `db`.`t` ORDER BY `id`") == 0);
+    CHECK(table_query_sql(SqlDialect::Sqlite, sv("main"), sv("t"), sv("x IS NULL"), sv(""), true, sql, sizeof sql,
+                          &len));
+    CHECK(std::strcmp(sql, "SELECT * FROM \"main\".\"t\" WHERE (x IS NULL\n)") == 0);
+
+    // SQLite reads an unclosed block comment to the end of the text, which would drop the ORDER BY without an error.
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+          sqlite3_exec(db, "CREATE TABLE t(id INTEGER)", nullptr, nullptr, nullptr) == SQLITE_OK);
+    auto prepares = [&](const char* condition) {
+        sqlite3_stmt* st = nullptr;
+        const bool built = table_query_sql(SqlDialect::Sqlite, sv(""), sv("t"), sv(condition), sv("id"), true, sql,
+                                           sizeof sql, &len);
+        const bool ok = built && sqlite3_prepare_v2(db, sql, static_cast<int>(len), &st, nullptr) == SQLITE_OK;
+        sqlite3_finalize(st);
+        return ok;
+    };
+    CHECK(prepares("id > 1 -- note"));
+    CHECK(prepares("id > 1 /* note */"));
+    CHECK(!prepares("id > 1 /* note"));
+    CHECK(!prepares("id > '1"));
+    sqlite3_close(db);
+    // The longest that fits, then one byte short of the NUL.
+    const char* full = "SELECT * FROM \"t\" ORDER BY \"id\" DESC";
+    const uint32_t full_len = static_cast<uint32_t>(std::strlen(full));
+    CHECK(table_query_sql(SqlDialect::Sqlite, sv(""), sv("t"), sv(""), sv("id"), true, sql, full_len + 1, &len) &&
+          std::strcmp(sql, full) == 0);
+    CHECK(!table_query_sql(SqlDialect::Sqlite, sv(""), sv("t"), sv(""), sv("id"), true, sql, full_len, &len) &&
+          sql[0] == '\0');
+    CHECK(!table_query_sql(SqlDialect::Sqlite, sv(""), sv("t"), sv("a = 1"), sv(""), false, sql, 24, &len));
 }
 
 template <class Make>
@@ -1885,6 +2124,7 @@ int main() {
     test_catalog_sqlite();
     test_catalog_pg();
     test_catalog_mysql();
+    test_row_format();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
