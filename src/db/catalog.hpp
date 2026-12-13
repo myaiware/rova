@@ -22,6 +22,8 @@ bool select_all_sql(SqlDialect dialect, StrView schema, StrView object, char* ou
 class CatalogLoader {
 public:
     CatalogLoader() = default;
+    // The workers write into store_, which is destroyed before the sources that would join them.
+    ~CatalogLoader() { cancel_and_wait(); }
     CatalogLoader(const CatalogLoader&) = delete;
     CatalogLoader& operator=(const CatalogLoader&) = delete;
 
