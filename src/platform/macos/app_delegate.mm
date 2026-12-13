@@ -521,6 +521,8 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
     Session& session = app().session;
+    // A hidden window gets no display link ticks, so an apply that ended may not be collected yet.
+    session.refresh();
     [_view endCellEdit:YES];
     // Quitting now would race the COMMIT, so neither "discards" nor "applies" would be true.
     const uint32_t applying = session.tabs_applying_edits();

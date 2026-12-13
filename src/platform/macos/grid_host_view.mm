@@ -579,8 +579,12 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (first < 0x20 || first == 0x7F || (first >= 0xF700 && first <= 0xF8FF)) {
         return NO;
     }
-    [self beginCellEditTyping:event];
-    return YES;
+    // Elsewhere a digit still opens Go to Row.
+    GridView& grid = session.active_grid();
+    if (!session.can_edit_cell(session.active(), grid.cursor_row(), grid.cursor_col())) {
+        return NO;
+    }
+    return [self beginCellEditTyping:event];
 }
 
 - (void)positionCellField {
