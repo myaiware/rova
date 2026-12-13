@@ -2168,7 +2168,8 @@ static void test_catalog_mysql() {
 // ---- ER diagrams ----
 
 // nullptr stands for SQL NULL.
-static bool fill_keys(TableStore& t, const char* const (*rows)[kKeysColumns], uint32_t count) {
+static bool fill_keys(TableStore& t, const char* const (*rows)[kKeysColumns], uint32_t count,
+                      LoadState state = LoadState::Done) {
     if (!t.begin_materialized(kKeysColumns)) {
         return false;
     }
@@ -2190,7 +2191,7 @@ static bool fill_keys(TableStore& t, const char* const (*rows)[kKeysColumns], ui
         }
     }
     t.publish_rows();
-    t.finish(LoadState::Done, StrView{"", 0});
+    t.finish(state, StrView{"", 0});
     return true;
 }
 
@@ -2411,6 +2412,15 @@ static void test_er_model() {
     ErModel no_keys;
     CHECK(no_keys.build(schema, nullptr, sv("a"), false, true));
     CHECK(no_keys.entity_count() == 8 && no_keys.relation_count() == 0);
+    // A keys read stopped or failed after some rows draws no edges rather than some of them.
+    static const LoadState cut_states[] = {LoadState::Cancelled, LoadState::Failed};
+    for (const LoadState state : cut_states) {
+        TableStore cut;
+        CHECK(fill_keys(cut, keys, sizeof keys / sizeof keys[0], state) && cut.row_count() == 8);
+        ErModel boxes_only;
+        CHECK(boxes_only.build(schema, &cut, sv("a"), false, true));
+        CHECK(boxes_only.entity_count() == 8 && boxes_only.relation_count() == 0 && boxes_only.dangling_count() == 0);
+    }
     ErModel none;
     CHECK(none.build(schema, &key_store, sv("missing"), false, true) && none.empty());
 
