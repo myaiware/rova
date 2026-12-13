@@ -142,6 +142,57 @@ bool select_all_sql(SqlDialect dialect, StrView schema, StrView object, char* ou
     return true;
 }
 
+TableCondition check_table_condition(SqlDialect dialect, StrView condition) {
+    SqlLexer<char> lexer(condition.ptr, condition.ptr != nullptr ? condition.len : 0, dialect);
+    TableCondition result = TableCondition::Blank;
+    SqlToken token{};
+    while (lexer.next(&token)) {
+        if (token.kind == SqlTokenKind::Semicolon) {
+            return TableCondition::SecondStatement;
+        }
+        if (token.kind != SqlTokenKind::Space && token.kind != SqlTokenKind::Comment) {
+            result = TableCondition::Single;
+        }
+    }
+    return result;
+}
+
+bool table_query_sql(SqlDialect dialect, StrView schema, StrView object, StrView condition, StrView order_column,
+                     bool descending, char* out, uint32_t cap, uint32_t* len) {
+    uint32_t at = 0;
+    if (!select_all_sql(dialect, schema, object, out, cap, &at)) {
+        return false;
+    }
+    auto put = [&](const char* text, uint32_t n) {
+        if (n >= cap - at) {
+            return false;
+        }
+        memcpy(out + at, text, n);
+        at += n;
+        out[at] = '\0';
+        return true;
+    };
+    bool ok = true;
+    if (condition.len > 0) {
+        // The line break ends a trailing line comment; an unclosed block comment swallows the ")" and fails.
+        ok = condition.ptr != nullptr && put(" WHERE (", 8) && put(condition.ptr, condition.len) && put("\n)", 2);
+    }
+    if (ok && order_column.len > 0) {
+        uint32_t part = 0;
+        ok = put(" ORDER BY ", 10) && quote_identifier(dialect, order_column, out + at, cap - at, &part);
+        at += ok ? part : 0;
+        ok = ok && (!descending || put(" DESC", 5));
+    }
+    if (!ok) {
+        out[0] = '\0';
+        return false;
+    }
+    if (len != nullptr) {
+        *len = at;
+    }
+    return true;
+}
+
 bool CatalogLoader::load_sqlite(const char* path) {
     cancel_and_wait();
     error_[0] = '\0';

@@ -18,6 +18,14 @@ bool quote_identifier(SqlDialect dialect, StrView name, char* out, uint32_t cap,
 // SELECT * FROM the quoted object, qualified by the schema unless it is empty.
 bool select_all_sql(SqlDialect dialect, StrView schema, StrView object, char* out, uint32_t cap, uint32_t* len);
 
+enum class TableCondition : uint8_t { Blank, Single, SecondStatement };
+// The WHERE condition of a table tab: blank when it holds only spaces and comments, and a semicolon outside strings
+// and comments would start a second statement.
+TableCondition check_table_condition(SqlDialect dialect, StrView condition);
+// select_all_sql() with the user's own WHERE condition in parentheses and an ORDER BY column, each left out when empty.
+bool table_query_sql(SqlDialect dialect, StrView schema, StrView object, StrView condition, StrView order_column,
+                     bool descending, char* out, uint32_t cap, uint32_t* len);
+
 // Loads the catalog of a connection on a connection of its own, so the database tab keeps working meanwhile.
 class CatalogLoader {
 public:
