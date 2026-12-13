@@ -26,8 +26,10 @@ jobs:
       run:
         shell: bash
     steps:
+      # The release notes list the commits since the previous tag.
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Version
@@ -42,6 +44,7 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match version $version in CMakeLists.txt"
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "dmg=Rova_${version}_aarch64.dmg" >> "$GITHUB_OUTPUT"
 
       - name: Install the build tools
@@ -84,6 +87,19 @@ jobs:
           ln -s /Applications dmg/Applications
           hdiutil create -volname Rova -srcfolder dmg -fs HFS+ -format UDZO -ov "$DMG"
 
+      # A manual run after the version bump previews in its summary the notes the tag will get.
+      - name: Release notes
+        env:
+          DMG: ${{ steps.version.outputs.dmg }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" != tag ] && git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
+            echo "v$VERSION is released already, bump the version in CMakeLists.txt to preview the next notes" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          scripts/release_notes.sh "v$VERSION" "$DMG" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload to the draft release
         if: github.ref_type == 'tag'
         env:
@@ -91,16 +107,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           DMG: ${{ steps.version.outputs.dmg }}
           MYSQL_SOURCE: ${{ steps.source.outputs.mysql }}
-          BODY: |
-            Unsigned build
-            macOS: open it once, then allow it in System Settings, Privacy & Security
-            The app carries the MySQL client library (GPL 2.0 with the Universal FOSS Exception), its source is attached
         run: |
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$DMG" "$MYSQL_SOURCE" --clobber
-          else
+          notes="$RUNNER_TEMP/notes.md"
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2> /dev/null); then
             gh release create "$GITHUB_REF_NAME" "$DMG" "$MYSQL_SOURCE" --draft --verify-tag \
-              --title "Rova $GITHUB_REF_NAME" --notes "$BODY"
+              --title "Rova $GITHUB_REF_NAME" --notes-file "$notes"
+          elif [ "$draft" = true ]; then
+            # The notes carry the checksum of the image, so a rerun replaces both.
+            gh release upload "$GITHUB_REF_NAME" "$DMG" "$MYSQL_SOURCE" --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            echo "::error::Release $GITHUB_REF_NAME is published, so its disk image stays as it is"
+            exit 1
           fi
 
       # A manual run keeps the disk image as a workflow artifact.
