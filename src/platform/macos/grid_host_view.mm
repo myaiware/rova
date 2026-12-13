@@ -509,6 +509,11 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 #pragma mark Cell editing
 
 - (BOOL)beginCellEdit {
+    return [self beginCellEditTyping:nil];
+}
+
+// With a key, the field starts empty and its editor takes the key, so an input method composes it as usual.
+- (BOOL)beginCellEditTyping:(NSEvent*)key {
     Session& session = app().session;
     const uint32_t active = session.active();
     GridView& grid = session.active_grid();
@@ -543,6 +548,9 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
                                                             encoding:NSUTF8StringEncoding] ?: @"";
     _cellField.placeholderString = null ? @"NULL" : nil;
     _cellStart = null ? nil : _cellField.stringValue;
+    if (key) {
+        _cellField.stringValue = @"";
+    }
     _cellTab = active;
     _cellNumber = session.query_number(active);
     _cellRow = row;
@@ -550,8 +558,28 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     [self positionCellField];
     _cellField.hidden = NO;
     [self.window makeFirstResponder:_cellField];
-    [_cellField.currentEditor selectAll:nil];
+    if (key) {
+        [_cellField.currentEditor keyDown:key];
+    } else {
+        [_cellField.currentEditor selectAll:nil];
+    }
     [self wake];
+    return YES;
+}
+
+// A key that types text on a cell of a table tab starts an edit with it, as in a spreadsheet.
+- (BOOL)typeStartsCellEdit:(NSEvent*)event {
+    Session& session = app().session;
+    if (session.prompt_active() || session.sidebar_focused() || !session.is_table_tab(session.active()) ||
+        (event.modifierFlags & NSEventModifierFlagControl) || event.characters.length == 0) {
+        return NO;
+    }
+    const unichar first = [event.characters characterAtIndex:0];
+    // Control characters (Return, Tab, Esc, Backspace) and the function key range (arrows, Home, F1) navigate.
+    if (first < 0x20 || first == 0x7F || (first >= 0xF700 && first <= 0xF8FF)) {
+        return NO;
+    }
+    [self beginCellEditTyping:event];
     return YES;
 }
 
@@ -1334,6 +1362,9 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     }
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         [super keyDown:event];
+        return;
+    }
+    if ([self typeStartsCellEdit:event]) {
         return;
     }
     [[self inputContext] handleEvent:event];
