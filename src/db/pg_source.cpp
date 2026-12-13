@@ -14,6 +14,9 @@
 namespace rova {
 
 using detail::copy_cstr;
+using detail::EditExec;
+using detail::edit_note_error;
+using detail::run_edit_batch;
 using detail::wipe;
 using detail::cstr_view;
 
@@ -43,6 +46,7 @@ struct PqApi {
     decltype(&PQerrorMessage) error_message;
     decltype(&PQfinish) finish;
     decltype(&PQsendQuery) send_query;
+    decltype(&PQsendQueryParams) send_query_params;
     decltype(&PQsetSingleRowMode) set_single_row_mode;
     decltype(&PQsetChunkedRowsMode) set_chunked_rows_mode;
     decltype(&PQgetResult) get_result;
@@ -102,6 +106,7 @@ void load_pq() {
                     bind(lib, "PQstatus", &api.status) &&
                     bind(lib, "PQerrorMessage", &api.error_message) && bind(lib, "PQfinish", &api.finish) &&
                     bind(lib, "PQsendQuery", &api.send_query) &&
+                    bind(lib, "PQsendQueryParams", &api.send_query_params) &&
                     bind(lib, "PQsetSingleRowMode", &api.set_single_row_mode) &&
                     bind(lib, "PQsetChunkedRowsMode", &api.set_chunked_rows_mode, false) &&
                     bind(lib, "PQgetResult", &api.get_result) && bind(lib, "PQresultStatus", &api.result_status) &&
@@ -539,32 +544,42 @@ void PgSession::send_cancel_request() {
     }
 }
 
+void* PgSession::connect_for_run(char* err, size_t cap, LoadState* state) {
+    if (conn_ != nullptr) {
+        return conn_;
+    }
+    PGconn* conn = nullptr;
+    const Connect connected = connect_polling(conninfo_, cancel_, &conn);
+    if (connected == Connect::Ok && g_pq.status(conn) == CONNECTION_OK) {
+        conn_ = conn;
+        return conn;
+    }
+    *state = LoadState::Cancelled;
+    err[0] = '\0';
+    if (connected != Connect::Cancelled) {
+        *state = LoadState::Failed;
+        copy_cstr(err, cap,
+                  connected == Connect::TimedOut ? "Connection timed out"
+                  : conn != nullptr          ? g_pq.error_message(conn)
+                                             : "Out of memory");
+    }
+    if (conn != nullptr) {
+        g_pq.finish(conn);
+    }
+    return nullptr;
+}
+
 void PgSession::run_worker() {
     TableStore* store = target_;
     RunSummary summary;
     char errbuf[1024];
-    PGconn* conn = static_cast<PGconn*>(conn_);
+    LoadState connect_state = LoadState::Failed;
+    PGconn* conn = static_cast<PGconn*>(connect_for_run(errbuf, sizeof errbuf, &connect_state));
     if (conn == nullptr) {
-        const Connect connected = connect_polling(conninfo_, cancel_, &conn);
-        if (connected != Connect::Ok || g_pq.status(conn) != CONNECTION_OK) {
-            LoadState state = LoadState::Cancelled;
-            errbuf[0] = '\0';
-            if (connected != Connect::Cancelled) {
-                state = LoadState::Failed;
-                copy_cstr(errbuf, sizeof errbuf,
-                          connected == Connect::TimedOut ? "Connection timed out"
-                          : conn != nullptr          ? g_pq.error_message(conn)
-                                                     : "Out of memory");
-            }
-            if (conn != nullptr) {
-                g_pq.finish(conn);
-            }
-            summary_ = summary;
-            store->finish(state, cstr_view(errbuf));
-            busy_.store(false, std::memory_order_release);
-            return;
-        }
-        conn_ = conn;
+        summary_ = summary;
+        store->finish(connect_state, cstr_view(errbuf));
+        busy_.store(false, std::memory_order_release);
+        return;
     }
 
     PgStream out;
@@ -589,6 +604,141 @@ void PgSession::run_worker() {
     busy_.store(false, std::memory_order_release);
 }
 
+namespace {
+
+// Only the UPDATE watches cancel_, so a rollback after a cancel still runs.
+template <class SendCancel>
+struct PgEdit {
+    PGconn* conn;
+    const std::atomic<bool>* cancel;
+    const std::atomic<bool>* closing;
+    SendCancel send_cancel;
+    bool lost = false;
+    bool abandoned = false;
+
+    bool stop_requested() const {
+        return cancel->load(std::memory_order_acquire) || closing->load(std::memory_order_acquire);
+    }
+
+    EditExec exec(const char* sql, uint32_t n, const char* const* values, bool watch_cancel, int64_t* count, char* err,
+                  size_t cap) {
+        err[0] = '\0';
+        const bool sent = n == 0 ? g_pq.send_query(conn, sql)
+                                 : g_pq.send_query_params(conn, sql, static_cast<int>(n), nullptr, values, nullptr,
+                                                          nullptr, 0) != 0;
+        if (!sent) {
+            copy_cstr(err, cap, g_pq.error_message(conn));
+            lost = g_pq.status(conn) != CONNECTION_OK;
+            return lost ? EditExec::Lost : EditExec::Error;
+        }
+        bool errored = false;
+        uint64_t last_cancel_ns = 0;
+        for (;;) {
+            while (g_pq.is_busy(conn)) {
+                if (closing->load(std::memory_order_acquire)) {
+                    abandoned = true;
+                    lost = true;
+                    copy_cstr(err, cap, "The connection was closed");
+                    return EditExec::Lost;
+                }
+                if (watch_cancel && cancel->load(std::memory_order_acquire)) {
+                    const uint64_t now = now_ns();
+                    if (last_cancel_ns == 0 || now - last_cancel_ns >= kCancelResendNs) {
+                        send_cancel();
+                        last_cancel_ns = now;
+                    }
+                }
+                const int fd = g_pq.socket(conn);
+                if (fd < 0) {
+                    break;
+                }
+                const int ready = wait_socket(fd, true);
+                if ((ready < 0 && errno != EINTR) || (ready > 0 && !g_pq.consume_input(conn))) {
+                    break;
+                }
+            }
+            PGresult* res = g_pq.get_result(conn);
+            if (res == nullptr) {
+                break;
+            }
+            const ExecStatusType status = g_pq.result_status(res);
+            if (status == PGRES_COMMAND_OK) {
+                const char* tuples = g_pq.cmd_tuples(res);
+                *count = tuples != nullptr && tuples[0] != '\0' ? strtoll(tuples, nullptr, 10) : -1;
+            } else if (status != PGRES_TUPLES_OK && status != PGRES_EMPTY_QUERY && !errored) {
+                errored = true;
+                copy_cstr(err, cap, g_pq.result_error_message(res));
+            }
+            g_pq.clear(res);
+        }
+        if (g_pq.status(conn) != CONNECTION_OK) {
+            if (err[0] == '\0') {
+                copy_cstr(err, cap, g_pq.error_message(conn));
+            }
+            lost = true;
+            return EditExec::Lost;
+        }
+        if (errored) {
+            return watch_cancel && cancel->load(std::memory_order_acquire) ? EditExec::Cancelled : EditExec::Error;
+        }
+        return EditExec::Ok;
+    }
+
+    EditExec command(const char* sql, char* err, size_t cap) {
+        int64_t count = 0;
+        const bool rollback = sql[0] == 'R';
+        EditExec r = exec(sql, 0, nullptr, false, &count, err, cap);
+        // A late cancel request can end the rollback itself.
+        for (int retry = 0; rollback && r != EditExec::Lost && retry < 3 &&
+                            g_pq.transaction_status(conn) != PQTRANS_IDLE;
+             ++retry) {
+            r = exec(sql, 0, nullptr, false, &count, err, cap);
+        }
+        return r;
+    }
+
+    EditExec update(const EditStatement& st, int64_t* count, char* err, size_t cap) {
+        const char* values[65536 / 16];
+        if (st.param_count > sizeof values / sizeof values[0]) {
+            copy_cstr(err, cap, "Too many values in one row");
+            return EditExec::Error;
+        }
+        for (uint32_t i = 0; i < st.param_count; ++i) {
+            values[i] = st.params[i].kind == CellKind::Null ? nullptr : st.params[i].ptr;
+        }
+        return exec(st.sql.ptr, st.param_count, values, true, count, err, cap);
+    }
+};
+
+}  // namespace
+
+void PgSession::run_apply() {
+    RunSummary summary;
+    char err[512];
+    LoadState state = LoadState::Failed;
+    PGconn* conn = static_cast<PGconn*>(connect_for_run(err, sizeof err, &state));
+    if (conn == nullptr) {
+        if (state != LoadState::Cancelled) {
+            edit_note_error(&edit_result_, nullptr, -1, err);
+        } else {
+            edit_result_.cancelled = true;
+        }
+    } else {
+        auto send = [this] { send_cancel_request(); };
+        PgEdit<decltype(send)> engine = {conn, &cancel_, &closing_, send};
+        run_edit_batch(*batch_, engine, &edit_result_);
+        if (engine.lost) {
+            summary.connection_lost = !engine.abandoned;
+            disconnect();
+        } else {
+            summary.tx = tx_state(conn);
+        }
+    }
+    copy_cstr(summary.tag, sizeof summary.tag, edit_result_.committed ? "COMMIT" : "ROLLBACK");
+    summary_ = summary;
+    busy_.store(false, std::memory_order_release);
+}
+
 #else
 
 namespace {
@@ -608,6 +758,10 @@ void PgSession::disconnect() { conn_ = nullptr; }
 void PgSession::send_cancel_request() {}
 
 void PgSession::run_worker() {}
+
+void PgSession::run_apply() {}
+
+void* PgSession::connect_for_run(char*, size_t, LoadState*) { return nullptr; }
 
 #endif
 
@@ -753,6 +907,11 @@ bool PgSession::run_async(StrView sql, TableStore* dst) {
     sql_ = copy;
     dst->reset();
     target_ = dst;
+    applying_ = false;
+    return start_worker();
+}
+
+bool PgSession::start_worker() {
     cancel_.store(false, std::memory_order_release);
     busy_.store(true, std::memory_order_release);
     pthread_attr_t attr;
@@ -769,8 +928,42 @@ bool PgSession::run_async(StrView sql, TableStore* dst) {
     return true;
 }
 
+bool PgSession::apply_async(const EditBatch* batch) {
+    error_[0] = '\0';
+    if (!ensure_pq()) {
+        copy_cstr(error_, sizeof error_, kPqUnavailable);
+        return false;
+    }
+    if (running()) {
+        copy_cstr(error_, sizeof error_, "A query is running");
+        return false;
+    }
+    if (!is_open()) {
+        copy_cstr(error_, sizeof error_, "No connection");
+        return false;
+    }
+    if (batch == nullptr || batch->count == 0 || batch->dialect != SqlDialect::Postgres) {
+        copy_cstr(error_, sizeof error_, "Invalid edit batch");
+        return false;
+    }
+    if (summary_.tx == TxState::Open || summary_.tx == TxState::Failed) {
+        copy_cstr(error_, sizeof error_, "A transaction is open");
+        return false;
+    }
+    join_worker();
+    edit_result_ = EditResult{};
+    batch_ = batch;
+    applying_ = true;
+    return start_worker();
+}
+
 void* PgSession::worker_main(void* self) {
-    static_cast<PgSession*>(self)->run_worker();
+    PgSession* s = static_cast<PgSession*>(self);
+    if (s->applying_) {
+        s->run_apply();
+    } else {
+        s->run_worker();
+    }
     return nullptr;
 }
 

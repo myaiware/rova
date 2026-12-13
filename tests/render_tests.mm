@@ -252,6 +252,201 @@ static void test_grid() {
     CHECK(us < 1000.0);
 }
 
+static bool fill_text_store(TableStore& store, uint64_t rows) {
+    if (!store.begin_materialized(3)) {
+        return false;
+    }
+    const char* names[3] = {"a", "b", "c"};
+    for (uint32_t c = 0; c < 3; ++c) {
+        if (!store.set_column(c, {names[c], 1}, CellKind::Text, 12)) {
+            return false;
+        }
+    }
+    store.publish_schema();
+    for (uint64_t r = 0; r < rows; ++r) {
+        CellSlice* row = store.append_row();
+        if (!row) {
+            return false;
+        }
+        for (uint32_t c = 0; c < 3; ++c) {
+            uint32_t offset = 0;
+            char* bytes = store.alloc_bytes(4, &offset);
+            if (!bytes) {
+                return false;
+            }
+            memcpy(bytes, "WWWW", 4);
+            row[c] = make_cell(offset, 4, CellKind::Text);
+        }
+    }
+    store.publish_rows();
+    store.finish(LoadState::Done, {"", 0});
+    return true;
+}
+
+static void test_cell_rect() {
+    CTFontRef font = menlo();
+    GlyphAtlas atlas;
+    CHECK(atlas.init(font, nullptr, 12, 2, 16));
+    CFRelease(font);
+    const uint64_t counts[2] = {9999, 10000};
+    const double scrolls[4] = {0.0, 22.0 * 4000, 22.0 * 4000 + 7.25, 1e9};
+    uint32_t checks = 0;
+    for (uint64_t rows : counts) {
+        TableStore store;
+        CHECK(fill_text_store(store, rows));
+        GridView view;
+        view.attach(&store);
+        view.set_char_width(atlas.advance_pt());
+        view.set_viewport({900, 600, 2, 28, 78, 0});
+        CHECK(view.sync());
+        RectPt rect = {};
+        CHECK(!view.cell_rect(rows, 0, &rect) && !view.cell_rect(0, 3, &rect));
+        for (double scroll : scrolls) {
+            view.scroll_to_row(0);
+            view.scroll_by(0, scroll);
+            uint64_t first = view.first_visible_row();
+            for (uint64_t r = first; r < first + 6 && r < rows; ++r) {
+                for (uint32_t c = 0; c < 3; ++c) {
+                    CHECK(view.cell_rect(r, c, &rect));
+                    uint64_t hr = 0;
+                    uint32_t hc = 0;
+                    if (rect.y + rect.h * 0.5f < 28 + kHeaderHeightPt || rect.y + rect.h * 0.5f >= 600) {
+                        continue;
+                    }
+                    CHECK(view.hit_test_cell(rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f, &hr, &hc));
+                    CHECK(hr == r && hc == c);
+                    ++checks;
+                }
+            }
+        }
+        view.scroll_to_row(0);
+        view.scroll_by(50, 0);
+        CHECK(view.cell_rect(0, 1, &rect));
+        uint64_t hr = 0;
+        uint32_t hc = 0;
+        CHECK(view.hit_test_cell(rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f, &hr, &hc) && hr == 0 && hc == 1);
+        store.release();
+    }
+    CHECK(checks > 30);
+    printf("cell_rect ok: %u cells\n", checks);
+}
+
+struct QuadHit {
+    uint32_t solids;
+    uint32_t glyphs;
+};
+
+static QuadHit count_in_rect(const GpuQuad* q, uint32_t n, float x0, float y0, float x1, float y1, uint32_t color,
+                             bool match_color) {
+    QuadHit hit = {0, 0};
+    for (uint32_t i = 0; i < n; ++i) {
+        if (q[i].x < x0 - 0.5f || q[i].y < y0 - 0.5f || q[i].x + q[i].w > x1 + 0.5f || q[i].y + q[i].h > y1 + 0.5f) {
+            continue;
+        }
+        if (q[i].flags == kQuadSolid) {
+            hit.solids += (!match_color || q[i].color == color) ? 1 : 0;
+        } else if (!match_color || q[i].color == color) {
+            ++hit.glyphs;
+        }
+    }
+    return hit;
+}
+
+static void test_grid_edits() {
+    CTFontRef font = menlo();
+    GlyphAtlas atlas;
+    CHECK(atlas.init(font, nullptr, 12, 2, 16));
+    CFRelease(font);
+    TableStore store;
+    CHECK(fill_text_store(store, 200));
+    GridView view;
+    view.attach(&store);
+    view.set_char_width(atlas.advance_pt());
+    view.set_viewport({900, 600, 2, 28, 78, 0});
+    CHECK(view.sync());
+    Arena arena;
+    CHECK(arena.reserve(kMaxQuadsPerPass * sizeof(GpuQuad)));
+    GpuQuad* quads = arena.alloc_array<GpuQuad>(kMaxQuadsPerPass);
+    CHECK(quads);
+    const GridChrome chrome = {nullptr, 0, {nullptr, 0}};
+    const uint32_t tint = rgba(0x4A, 0x3B, 0x16);
+    const uint32_t null_color = rgba(0x6B, 0x70, 0x79);
+    const uint32_t text_color = rgba(0xD7, 0xDA, 0xE0);
+
+    EditSet edits;
+    CHECK(edits.set(3, 1, {"xy", 2}, false));
+    CHECK(edits.set(5, 2, {nullptr, 0}, true));
+    CHECK(edits.set(7, 0, {"gone", 4}, false));
+    CHECK(edits.set(9000, 0, {"far", 3}, false));
+
+    RectPt r31 = {}, r52 = {}, r70 = {};
+    CHECK(view.cell_rect(3, 1, &r31) && view.cell_rect(5, 2, &r52) && view.cell_rect(7, 0, &r70));
+    auto px = [](const RectPt& r, float* x0, float* y0, float* x1, float* y1) {
+        *x0 = std::round(r.x * 2);
+        *y0 = std::round(r.y * 2);
+        *x1 = std::round((r.x + r.w) * 2);
+        *y1 = std::round((r.y + r.h) * 2);
+    };
+    float x0, y0, x1, y1;
+    px(r31, &x0, &y0, &x1, &y1);
+    uint32_t n = view.build(atlas, chrome, quads, kMaxQuadsPerPass);
+    QuadHit before = count_in_rect(quads, n, x0, y0, x1, y1, text_color, true);
+    CHECK(before.glyphs == 4 && count_in_rect(quads, n, x0, y0, x1, y1, tint, true).solids == 0);
+    GpuQuad w_glyph = {};
+    for (uint32_t i = 0; i < n; ++i) {
+        if (quads[i].flags == kQuadGlyph && quads[i].x >= x0 && quads[i].x < x1 && quads[i].y >= y0 &&
+            quads[i].y < y1) {
+            w_glyph = quads[i];
+        }
+    }
+    CHECK(w_glyph.w != 0);
+
+    view.clear_dirty();
+    view.set_edits(&edits);
+    CHECK(view.dirty());
+    n = view.build(atlas, chrome, quads, kMaxQuadsPerPass);
+    bool exact_tint = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        exact_tint |= quads[i].flags == kQuadSolid && quads[i].color == tint && quads[i].x == x0 &&
+                      quads[i].y == y0 && quads[i].w == x1 - x0 && quads[i].h == y1 - y0;
+    }
+    CHECK(exact_tint);
+    QuadHit after = count_in_rect(quads, n, x0, y0, x1, y1, text_color, true);
+    CHECK(after.glyphs == 2);
+    for (uint32_t i = 0; i < n; ++i) {
+        bool inside = quads[i].x >= x0 && quads[i].x < x1 && quads[i].y >= y0 && quads[i].y < y1;
+        CHECK(!(inside && quads[i].flags == kQuadGlyph && quads[i].u == w_glyph.u && quads[i].v == w_glyph.v));
+    }
+
+    px(r52, &x0, &y0, &x1, &y1);
+    CHECK(count_in_rect(quads, n, x0, y0, x1, y1, tint, true).solids == 1);
+    CHECK(count_in_rect(quads, n, x0, y0, x1, y1, null_color, true).glyphs == 4);
+    CHECK(count_in_rect(quads, n, x0, y0, x1, y1, text_color, true).glyphs == 0);
+
+    px(r70, &x0, &y0, &x1, &y1);
+    CHECK(count_in_rect(quads, n, x0, y0, x1, y1, text_color, true).glyphs == 4);
+
+    view.set_cursor(7, 0);
+    n = view.build(atlas, chrome, quads, kMaxQuadsPerPass);
+    CHECK(view.cell_rect(7, 0, &r70));
+    px(r70, &x0, &y0, &x1, &y1);
+    uint32_t border = rgba(0x4C, 0x8D, 0xF6);
+    bool border_seen = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        border_seen |= quads[i].flags == kQuadSolid && quads[i].color == border && quads[i].x == x0 &&
+                       quads[i].y == y0 && quads[i].w == x1 - x0;
+    }
+    CHECK(border_seen);
+
+    uint32_t tiny = view.build(atlas, chrome, quads, 40);
+    CHECK(tiny == 40);
+    view.set_edits(nullptr);
+    CHECK(view.build(atlas, chrome, quads, kMaxQuadsPerPass) > 0);
+    edits.clear(false);
+    store.release();
+    printf("grid edits ok\n");
+}
+
 static bool on_pixels(float pt, float scale) {
     float px = pt * scale;
     return std::fabs(px - std::round(px)) < 1e-3f;
@@ -1035,6 +1230,8 @@ int main() {
     test_atlas();
     test_hud();
     test_grid();
+    test_cell_rect();
+    test_grid_edits();
     test_chrome();
     test_sidebar_layout();
     test_sidebar_chrome_hits();

@@ -14,6 +14,7 @@ constexpr uint32_t kStripe = rgba(0x22, 0x23, 0x28);
 constexpr uint32_t kCursorRow = rgba(0x26, 0x30, 0x42);
 constexpr uint32_t kCursorCell = rgba(0x2F, 0x4A, 0x73);
 constexpr uint32_t kCursorBorder = rgba(0x4C, 0x8D, 0xF6);
+constexpr uint32_t kEditTint = rgba(0x4A, 0x3B, 0x16);
 constexpr uint32_t kTextColor = rgba(0xD7, 0xDA, 0xE0);
 constexpr uint32_t kNumberColor = rgba(0xB5, 0xCE, 0xA8);
 constexpr uint32_t kNullColor = rgba(0x6B, 0x70, 0x79);
@@ -328,6 +329,21 @@ bool GridView::hit_test_cell(float x_pt, float y_pt, uint64_t* row, uint32_t* co
     return true;
 }
 
+bool GridView::cell_rect(uint64_t row, uint32_t col, RectPt* out) const {
+    if (!layout_ready_ || col >= col_count_ || row >= known_rows_) {
+        return false;
+    }
+    double x = static_cast<double>(gutter_w_pt_) + static_cast<double>(col_x_pt_[col]) - scroll_x_;
+    double y = static_cast<double>(body_top_pt()) + static_cast<double>(row) * kRowHeightPt - scroll_y_;
+    *out = {static_cast<float>(x), static_cast<float>(y), col_x_pt_[col + 1] - col_x_pt_[col], kRowHeightPt};
+    return true;
+}
+
+void GridView::set_edits(const EditSet* edits) {
+    edits_ = edits;
+    dirty_ = true;
+}
+
 int32_t GridView::hit_test_tab(float x_pt, float y_pt) const {
     for (uint32_t i = 0; i < tab_rect_count_; ++i) {
         const RectPt& r = tab_rects_[i];
@@ -436,6 +452,9 @@ uint32_t GridView::build(GlyphAtlas& atlas, const GridChrome& chrome, GpuQuad* o
     }
     const float data_x = gutter_px;
     const float data_w_px = std::max(0.0f, width_px - gutter_px);
+    const uint32_t edit_total = edits_ ? edits_->count() : 0;
+    uint32_t tint_at = edits_ ? edits_->lower_bound(first) : 0;
+    uint32_t text_at = tint_at;
 
     for (uint32_t i = 0; i < row_count; ++i) {
         uint64_t r = first + i;
@@ -452,16 +471,39 @@ uint32_t GridView::build(GlyphAtlas& atlas, const GridChrome& chrome, GpuQuad* o
                 em.solid_edges(x0 + hair, top + hair, x1 - hair, top + row_h_px - hair, kCursorCell);
             }
         }
+        for (; tint_at < edit_total && edits_->edit(tint_at).row <= r; ++tint_at) {
+            uint32_t c = edits_->edit(tint_at).col;
+            if (edits_->edit(tint_at).row < r || c < c0 || c >= c1) {
+                continue;
+            }
+            float inset = (r == cursor_row_ && c == cursor_col_) ? hair : 0.0f;
+            em.solid_edges(edges[c - c0] + inset, top + inset, edges[c - c0 + 1] - inset, top + row_h_px - inset,
+                           kEditTint);
+        }
     }
 
     for (uint32_t i = 0; i < row_count && !em.full(); ++i) {
         uint64_t r = first + i;
         float top = row_top(r);
+        while (text_at < edit_total && (edits_->edit(text_at).row < r ||
+                                        (edits_->edit(text_at).row == r && edits_->edit(text_at).col < c0))) {
+            ++text_at;
+        }
         for (uint32_t c = c0; c < c1 && !em.full(); ++c) {
-            Cell cell = store_->cell(r, c);
             uint32_t max_cells = store_->column(c).width_chars;
             float left = edges[c - c0] + pad_px;
             float right = edges[c - c0 + 1] - pad_px;
+            if (text_at < edit_total && edits_->edit(text_at).row == r && edits_->edit(text_at).col == c) {
+                const PendingEdit& pending = edits_->edit(text_at++);
+                if (pending.kind == CellKind::Null) {
+                    draw_text("NULL", 4, max_cells, FontFace::Regular, kNullColor, left, top, row_h_px, false);
+                } else {
+                    draw_text(pending.value, pending.len, max_cells, FontFace::Regular, kTextColor, left, top,
+                              row_h_px, false);
+                }
+                continue;
+            }
+            Cell cell = store_->cell(r, c);
             switch (cell.kind) {
             case CellKind::Null:
                 draw_text("NULL", 4, max_cells, FontFace::Regular, kNullColor, left, top, row_h_px, false);

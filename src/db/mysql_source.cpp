@@ -20,6 +20,9 @@
 namespace rova {
 
 using detail::copy_cstr;
+using detail::EditExec;
+using detail::edit_note_error;
+using detail::run_edit_batch;
 using detail::wipe;
 using detail::cstr_view;
 
@@ -310,6 +313,7 @@ struct MysqlApi {
     decltype(&mysql_errno) error_number;
     decltype(&mysql_error) error_message;
     decltype(&mysql_close) close;
+    decltype(&mysql_real_escape_string_quote) escape_quote;
 };
 
 MysqlApi g_my = {};
@@ -343,7 +347,8 @@ bool load_mysql_from(const char* path) {
         bind(lib, "mysql_fetch_row_nonblocking", &api.fetch_row) &&
         bind(lib, "mysql_fetch_lengths", &api.fetch_lengths) && bind(lib, "mysql_free_result", &api.free_result) &&
         bind(lib, "mysql_thread_id", &api.thread_id) && bind(lib, "mysql_errno", &api.error_number) &&
-        bind(lib, "mysql_error", &api.error_message) && bind(lib, "mysql_close", &api.close);
+        bind(lib, "mysql_error", &api.error_message) && bind(lib, "mysql_close", &api.close) &&
+        bind(lib, "mysql_real_escape_string_quote", &api.escape_quote);
     // The socket descriptor is read from the MYSQL struct, so the library must match the headers' release series.
     if (ok && api.client_version() / 100 == MYSQL_VERSION_ID / 100 && api.library_init(0, nullptr, nullptr) == 0) {
         g_my = api;
@@ -940,29 +945,36 @@ void MysqlSession::drop_handle() {
 
 bool MysqlSession::available() { return ensure_mysql(); }
 
+bool MysqlSession::connect_handle(char* err, size_t cap, LoadState* state) {
+    if (handle_ != nullptr) {
+        return true;
+    }
+    Step step = Step::Done;
+    handle_ = open_connection(url_, nullptr, Stop(&cancel_, &closing_), kConnectTimeoutNs, &step, err, cap, address_,
+                              sizeof address_, CLIENT_MULTI_STATEMENTS | CLIENT_FOUND_ROWS);
+    if (handle_ == nullptr) {
+        *state = step == Step::Cancelled ? LoadState::Cancelled : LoadState::Failed;
+        if (step == Step::Cancelled) {
+            err[0] = '\0';
+        } else if (step == Step::TimedOut) {
+            copy_cstr(err, cap, "Connection timed out");
+        }
+        return false;
+    }
+    thread_id_ = g_my.thread_id(static_cast<MYSQL*>(handle_));
+    return true;
+}
+
 void MysqlSession::run_worker() {
     g_my.thread_init();
     TableStore* store = target_;
     char errbuf[1024];
     RunSummary out = {};
     memcpy(out.tag, tag_, sizeof out.tag);
-    bool finished = false;
-    if (handle_ == nullptr) {
-        Step step = Step::Done;
-        handle_ = open_connection(url_, nullptr, Stop(&cancel_, &closing_), kConnectTimeoutNs, &step, errbuf,
-                                  sizeof errbuf, address_, sizeof address_, CLIENT_MULTI_STATEMENTS | CLIENT_FOUND_ROWS);
-        if (handle_ == nullptr) {
-            if (step == Step::Cancelled) {
-                store->finish(LoadState::Cancelled, cstr_view(""));
-            } else {
-                store->finish(LoadState::Failed, cstr_view(step == Step::TimedOut ? "Connection timed out" : errbuf));
-            }
-            finished = true;
-        } else {
-            thread_id_ = g_my.thread_id(static_cast<MYSQL*>(handle_));
-        }
-    }
-    if (!finished) {
+    LoadState state = LoadState::Failed;
+    if (!connect_handle(errbuf, sizeof errbuf, &state)) {
+        store->finish(state, cstr_view(errbuf));
+    } else {
         Statement st = {static_cast<MYSQL*>(handle_), &url_, address_, thread_id_, &cancel_, &closing_, true,
                         sql_,                         sql_len_, store,  false,      false,   false,    -1};
         run_statement(st);
@@ -973,6 +985,151 @@ void MysqlSession::run_worker() {
             handle_ = nullptr;
         }
     }
+    summary_ = out;
+    busy_.store(false, std::memory_order_release);
+    g_my.thread_end();
+}
+
+namespace {
+
+// Only the UPDATE watches cancel_, so a rollback after a cancel still runs.
+struct MysqlEdit {
+    MYSQL* m;
+    const MysqlUrl* url;
+    const char* address;
+    unsigned long thread_id;
+    const std::atomic<bool>* cancel;
+    const std::atomic<bool>* closing;
+    Arena* scratch;
+    bool lost = false;
+    bool closed = false;
+
+    bool stop_requested() const {
+        return cancel->load(std::memory_order_acquire) || closing->load(std::memory_order_acquire);
+    }
+
+    EditExec run_sql(const char* sql, uint32_t len, bool watch_cancel, int64_t* count, char* err, size_t cap) {
+        err[0] = '\0';
+        bool killed = false;
+        net_async_status status;
+        const Step step = drive_ticking(
+            m, Stop(closing), 0, [&] { return g_my.query(m, sql, len); }, &status, 0, [&] {
+                if (watch_cancel && !killed && cancel->load(std::memory_order_acquire)) {
+                    killed = true;
+                    kill_query(*url, address, thread_id);
+                }
+            });
+        if (step == Step::Cancelled) {
+            closed = true;
+            lost = true;
+            copy_cstr(err, cap, "The connection was closed");
+            return EditExec::Lost;
+        }
+        if (step == Step::Failed) {
+            const unsigned code = g_my.error_number(m);
+            copy_cstr(err, cap, g_my.error_message(m));
+            if (m->net.vio == nullptr || code == kClientGone || code == kClientLost || code == kClientIdleTimeout) {
+                lost = true;
+                return EditExec::Lost;
+            }
+            return killed ? EditExec::Cancelled : EditExec::Error;
+        }
+        *count = static_cast<int64_t>(g_my.affected_rows(m));
+        return EditExec::Ok;
+    }
+
+    EditExec command(const char* sql, char* err, size_t cap) {
+        int64_t count = 0;
+        const uint32_t len = static_cast<uint32_t>(strlen(sql));
+        EditExec r = run_sql(sql, len, false, &count, err, cap);
+        // A late KILL QUERY can end the rollback itself.
+        for (int retry = 0; sql[0] == 'R' && r != EditExec::Lost && retry < 3 &&
+                            (m->server_status & SERVER_STATUS_IN_TRANS) != 0;
+             ++retry) {
+            r = run_sql(sql, len, false, &count, err, cap);
+        }
+        return r;
+    }
+
+    EditExec update(const EditStatement& st, int64_t* count, char* err, size_t cap) {
+        size_t need = static_cast<size_t>(st.sql.len) + 1;
+        for (uint32_t i = 0; i < st.param_count; ++i) {
+            const EditParam& p = st.params[i];
+            need += p.kind == CellKind::Null ? 4 : 3 + 2 * size_t(p.len);
+        }
+        scratch->reset();
+        char* text = static_cast<char*>(scratch->alloc(need, 1));
+        if (text == nullptr) {
+            copy_cstr(err, cap, "The statement is too large");
+            return EditExec::Error;
+        }
+        char* out = text;
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < st.sql.len; ++i) {
+            if (st.sql.ptr[i] != '\0') {
+                *out++ = st.sql.ptr[i];
+                continue;
+            }
+            if (next == st.param_count) {
+                copy_cstr(err, cap, "Invalid edit statement");
+                return EditExec::Error;
+            }
+            const EditParam& p = st.params[next++];
+            if (p.kind == CellKind::Null) {
+                memcpy(out, "NULL", 4);
+                out += 4;
+            } else if (p.kind == CellKind::Blob) {
+                static constexpr char kHex[] = "0123456789abcdef";
+                *out++ = 'X';
+                *out++ = '\'';
+                for (uint32_t b = 0; b < p.len; ++b) {
+                    const uint8_t v = static_cast<uint8_t>(p.ptr[b]);
+                    *out++ = kHex[v >> 4];
+                    *out++ = kHex[v & 15];
+                }
+                *out++ = '\'';
+            } else {
+                *out++ = '\'';
+                out += g_my.escape_quote(m, out, p.ptr, p.len, '\'');
+                *out++ = '\'';
+            }
+        }
+        if (next != st.param_count) {
+            copy_cstr(err, cap, "Invalid edit statement");
+            return EditExec::Error;
+        }
+        *out = '\0';
+        return run_sql(text, static_cast<uint32_t>(out - text), true, count, err, cap);
+    }
+};
+
+}  // namespace
+
+void MysqlSession::run_apply() {
+    g_my.thread_init();
+    RunSummary out = {};
+    char err[1024];
+    LoadState state = LoadState::Failed;
+    if (!connect_handle(err, sizeof err, &state)) {
+        if (state == LoadState::Cancelled) {
+            edit_result_.cancelled = true;
+        } else {
+            edit_note_error(&edit_result_, nullptr, -1, err);
+        }
+    } else {
+        MYSQL* m = static_cast<MYSQL*>(handle_);
+        MysqlEdit engine = {m, &url_, address_, thread_id_, &cancel_, &closing_, &scratch_};
+        run_edit_batch(*batch_, engine, &edit_result_);
+        if (engine.lost) {
+            out.connection_lost = !engine.closed;
+            out.tx = TxState::Unknown;
+            abort_connection(m, nullptr);
+            handle_ = nullptr;
+        } else {
+            out.tx = (m->server_status & SERVER_STATUS_IN_TRANS) != 0 ? TxState::Open : TxState::Idle;
+        }
+    }
+    copy_cstr(out.tag, sizeof out.tag, edit_result_.committed ? "COMMIT" : "ROLLBACK");
     summary_ = out;
     busy_.store(false, std::memory_order_release);
     g_my.thread_end();
@@ -994,6 +1151,10 @@ void MysqlSession::run_worker() {
     thread_id_ = 0;
     address_[0] = '\0';
 }
+
+void MysqlSession::run_apply() {}
+
+bool MysqlSession::connect_handle(char*, size_t, LoadState*) { return false; }
 
 void MysqlSession::drop_handle() { handle_ = nullptr; }
 
@@ -1171,6 +1332,11 @@ bool MysqlSession::run_async(StrView sql, TableStore* dst) {
     dst->reset();
     summary_ = {};
     target_ = dst;
+    applying_ = false;
+    return start_worker();
+}
+
+bool MysqlSession::start_worker() {
     cancel_.store(false, std::memory_order_release);
     closing_.store(false, std::memory_order_release);
     busy_.store(true, std::memory_order_release);
@@ -1188,8 +1354,48 @@ bool MysqlSession::run_async(StrView sql, TableStore* dst) {
     return true;
 }
 
+bool MysqlSession::apply_async(const EditBatch* batch) {
+    error_[0] = '\0';
+    if (busy_.load(std::memory_order_acquire)) {
+        copy_cstr(error_, sizeof error_, "A statement is already running");
+        return false;
+    }
+    if (!ensure_mysql()) {
+        copy_cstr(error_, sizeof error_,
+                  ROVA_HAVE_MYSQL ? "MySQL support is not available (libmysqlclient not found or a different version)"
+                                  : "MySQL support not built");
+        return false;
+    }
+    if (!open_) {
+        copy_cstr(error_, sizeof error_, "The session is not open");
+        return false;
+    }
+    if (batch == nullptr || batch->count == 0 || batch->dialect != SqlDialect::Mysql) {
+        copy_cstr(error_, sizeof error_, "Invalid edit batch");
+        return false;
+    }
+    if (summary_.tx == TxState::Open || summary_.tx == TxState::Failed) {
+        copy_cstr(error_, sizeof error_, "A transaction is open");
+        return false;
+    }
+    join_worker();
+    if (!scratch_.valid() && !scratch_.reserve(kScratchReserveBytes)) {
+        copy_cstr(error_, sizeof error_, "Cannot reserve memory");
+        return false;
+    }
+    edit_result_ = EditResult{};
+    batch_ = batch;
+    applying_ = true;
+    return start_worker();
+}
+
 void* MysqlSession::worker_main(void* self) {
-    static_cast<MysqlSession*>(self)->run_worker();
+    MysqlSession* s = static_cast<MysqlSession*>(self);
+    if (s->applying_) {
+        s->run_apply();
+    } else {
+        s->run_worker();
+    }
     return nullptr;
 }
 
