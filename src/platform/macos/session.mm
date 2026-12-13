@@ -171,7 +171,7 @@ uint32_t Session::tab_at(uint32_t position) const {
 }
 
 bool Session::shows_grid() const {
-    return !has_editor(active_) || placeholder_len_ == 0;
+    return !is_query_tab(active_) || placeholder_len_ == 0;
 }
 
 void Session::set_char_width_all(float advance_pt) {
@@ -848,27 +848,29 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
         }
 
         Buf p{out->placeholder, kPlaceholderCap, 0};
-        // A table tab shows a load and its error in the grid, under the filter field.
-        if (!q.table) {
-            if (!q.ran) {
-                p.str(kRunHint);
-            } else if (!store.schema_ready() || command) {
-                if (q.finished_ns == 0) {
-                    p.str("Running\xE2\x80\xA6  \xE2\x8C\x98. stops it");
-                } else if (state == LoadState::Failed) {
-                    p.view(first_line(store.status_message()));
-                } else if (state == LoadState::Cancelled) {
-                    p.str("Stopped");
+        if (q.table) {
+            // The filter field covers the strip where the grid writes its own error, so a failed load shows here.
+            if (q.finished_ns != 0 && state == LoadState::Failed) {
+                p.view(first_line(store.status_message()));
+            }
+        } else if (!q.ran) {
+            p.str(kRunHint);
+        } else if (!store.schema_ready() || command) {
+            if (q.finished_ns == 0) {
+                p.str("Running\xE2\x80\xA6  \xE2\x8C\x98. stops it");
+            } else if (state == LoadState::Failed) {
+                p.view(first_line(store.status_message()));
+            } else if (state == LoadState::Cancelled) {
+                p.str("Stopped");
+            } else {
+                const RunSummary& r = summary_of(q);
+                p.str(r.tag[0] ? r.tag : "Statement");
+                if (r.affected_rows >= 0) {
+                    p.str(kSep);
+                    p.u64(static_cast<uint64_t>(r.affected_rows));
+                    p.str(r.affected_rows == 1 ? " row affected" : " rows affected");
                 } else {
-                    const RunSummary& r = summary_of(q);
-                    p.str(r.tag[0] ? r.tag : "Statement");
-                    if (r.affected_rows >= 0) {
-                        p.str(kSep);
-                        p.u64(static_cast<uint64_t>(r.affected_rows));
-                        p.str(r.affected_rows == 1 ? " row affected" : " rows affected");
-                    } else {
-                        p.str(" done");
-                    }
+                    p.str(" done");
                 }
             }
         }
@@ -954,7 +956,7 @@ WorkspaceChrome Session::workspace_chrome() {
                                        query_tab && query_running(index)};
     }
     StrView placeholder = {nullptr, 0};
-    if (has_editor(active_)) {
+    if (is_query_tab(active_)) {
         placeholder = StrView{placeholder_, placeholder_len_};
     }
     return WorkspaceChrome{chrome_tabs_, n, can_open_query_tab(), StrView{status_, status_len_}, placeholder};
