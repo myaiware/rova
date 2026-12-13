@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.hpp"
+#include "core/edit_set.hpp"
 #include "core/table_store.hpp"
 #include "render/glyph_atlas.hpp"
 #include "render/gpu_types.hpp"
@@ -69,6 +70,8 @@ public:
 
     bool hit_test_cell(float x_pt, float y_pt, uint64_t* row, uint32_t* col) const;
     int32_t hit_test_tab(float x_pt, float y_pt) const;
+    bool cell_rect(uint64_t row, uint32_t col, RectPt* out) const;
+    void set_edits(const EditSet* edits);
 
     uint64_t cursor_row() const { return cursor_row_; }
     uint32_t cursor_col() const { return cursor_col_; }
@@ -106,6 +109,7 @@ private:
     uint32_t known_generation_ = UINT32_MAX;
     bool layout_ready_ = false;
     bool dirty_ = true;
+    const EditSet* edits_ = nullptr;
 
     Arena layout_;
     float* col_x_pt_ = nullptr;
