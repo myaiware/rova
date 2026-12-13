@@ -6,6 +6,7 @@
 #include "core/text.h"
 #include "render/hud.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -120,22 +121,27 @@ void Session::set_window(const GridViewport& window) {
 // A drag stores the clamped height; a smaller window only clamps the layout, so the editor grows back with it.
 void Session::set_editor_height(float height_pt) {
     if (chrome_view_.viewport().height_pt > 0) {
-        height_pt = chrome_view_.layout(true, height_pt).editor.h;
+        height_pt = chrome_view_.layout(true, height_pt, sidebar_shown() ? sidebar_width_pt_ : 0).editor.h;
     }
     editor_height_pt_ = height_pt;
     apply_viewports();
 }
 
 void Session::apply_viewports() {
-    GridViewport plain = chrome_view_.results_viewport(chrome_view_.layout(false, 0));
-    GridViewport split = chrome_view_.results_viewport(chrome_view_.layout(true, editor_height_pt_));
+    const float sidebar = sidebar_shown() ? sidebar_width_pt_ : 0;
+    const WorkspaceLayout plain_layout = chrome_view_.layout(false, 0, sidebar);
+    GridViewport plain = chrome_view_.results_viewport(plain_layout);
+    GridViewport split = chrome_view_.results_viewport(chrome_view_.layout(true, editor_height_pt_, sidebar));
     for (uint32_t i = 0; i < kTabCount; i++) {
         tabs_[i].grid.set_viewport(i >= kFirstQueryTab ? split : plain);
     }
+    sidebar_view_.set_viewport(GridViewport{plain_layout.sidebar.w, plain_layout.sidebar.h,
+                                            chrome_view_.viewport().scale, 0, 0, 0});
+    tabs_[active_].grid.mark_dirty();
 }
 
 WorkspaceLayout Session::layout() const {
-    return chrome_view_.layout(is_query_tab(active_), editor_height_pt_);
+    return chrome_view_.layout(is_query_tab(active_), editor_height_pt_, sidebar_shown() ? sidebar_width_pt_ : 0);
 }
 
 uint32_t Session::visible_tabs(uint32_t* out) const {
@@ -168,6 +174,7 @@ void Session::set_char_width_all(float advance_pt) {
     for (Tab& t : tabs_) {
         t.grid.set_char_width(advance_pt);
     }
+    sidebar_view_.set_char_width(advance_pt);
 }
 
 bool Session::load_current() {
@@ -215,6 +222,7 @@ bool Session::open_sqlite(const char* path, const char* table) {
         return false;
     }
     kind_ = DbKind::Sqlite;
+    copy_utf8(sqlite_path_, sizeof(sqlite_path_), path, strlen(path));
     table_index_ = 0;
     if (table) {
         int32_t found = source_.find_table(StrView{table, static_cast<uint32_t>(strlen(table))});
@@ -225,11 +233,13 @@ bool Session::open_sqlite(const char* path, const char* table) {
         }
     }
     error_[0] = 0;
-    if (!load_current()) {
-        return false;
+    // The objects come over a connection of their own, so the sidebar can list them when the first table fails.
+    const bool ok = load_current();
+    if (ok) {
+        select_tab(kDatabaseTab);
     }
-    select_tab(kDatabaseTab);
-    return true;
+    start_catalog();
+    return ok;
 }
 
 bool Session::open_postgres(const char* conninfo, const char* sql) {
@@ -269,11 +279,12 @@ bool Session::open_server(DbKind kind, const char* url, const char* sql) {
     snprintf(server_sql_, sizeof(server_sql_), "%s", sql);
     kind_ = kind;
     error_[0] = 0;
-    if (!load_current()) {
-        return false;
+    const bool ok = load_current();
+    if (ok) {
+        select_tab(kDatabaseTab);
     }
-    select_tab(kDatabaseTab);
-    return true;
+    start_catalog();
+    return ok;
 }
 
 bool Session::run_sql(const char* sql) {
@@ -290,6 +301,7 @@ bool Session::run_sql(const char* sql) {
         return false;
     }
     snprintf(server_sql_, sizeof(server_sql_), "%s", sql);
+    db_object_[0] = 0;
     error_[0] = 0;
     bool ok = load_current();
     select_tab(kDatabaseTab);
@@ -302,17 +314,29 @@ void Session::close_database() {
     }
     stop_loaders();
     source_.close();
+    // The model points into the catalog rows, so it goes first.
+    schema_.clear();
+    catalog_.close();
+    schema_pending_ = false;
+    sidebar_selected_ = kNoNode;
+    sidebar_focused_ = false;
+    filter_len_ = 0;
+    sidebar_message_[0] = 0;
+    sidebar_view_.set_row_count(0);
     Tab& db = tabs_[kDatabaseTab];
     db.store.reset();
     db.present = false;
     kind_ = DbKind::None;
     table_index_ = 0;
+    sqlite_path_[0] = 0;
     server_url_[0] = 0;
     server_sql_[0] = 0;
     server_label_[0] = 0;
+    db_object_[0] = 0;
     if (active_ == kDatabaseTab) {
         select_tab(kBenchmarkTab);
     }
+    apply_viewports();
 }
 
 bool Session::can_open_query_tab() const {
@@ -657,6 +681,7 @@ bool Session::step_table(int direction) {
     uint32_t n = source_.table_count();
     table_index_ = (table_index_ + (direction < 0 ? n - 1 : 1)) % n;
     load_current();
+    select_shown_table();
     return true;
 }
 
@@ -669,7 +694,7 @@ bool Session::reload() {
 }
 
 bool Session::busy() const {
-    if (source_.loading() || pg_.loading() || mysql_.loading()) {
+    if (source_.loading() || pg_.loading() || mysql_.loading() || catalog_.loading()) {
         return true;
     }
     for (uint32_t i = 0; i < query_count_; i++) {
@@ -714,10 +739,12 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
             b.view(source_.file_name());
             b.str(" \xE2\x80\xBA ");
             b.view(source_.table_name(table_index_));
-        } else if (server_label_[0]) {
-            b.str(server_label_);
         } else {
-            b.str(kind_ == DbKind::Mysql ? "MySQL" : "PostgreSQL");
+            b.str(server_label_[0] ? server_label_ : kind_ == DbKind::Mysql ? "MySQL" : "PostgreSQL");
+            if (db_object_[0]) {
+                b.str(" \xE2\x80\xBA ");
+                b.str(db_object_);
+            }
         }
         out->label_len[i] = b.len;
     }
@@ -855,6 +882,10 @@ bool Session::refresh() {
     uint32_t active_before = active_;
     close_finished_commits();
     bool changed = tabs_[active_].grid.sync() || active_ != active_before;
+    if (schema_pending_ && !catalog_.loading()) {
+        finish_catalog();
+        changed = true;
+    }
     uint64_t now = monotonic_ns();
     for (uint32_t i = 0; i < query_count_; i++) {
         uint32_t index = query_order_[i];
@@ -954,6 +985,372 @@ void Session::go_to_row(uint64_t one_based_row) {
     grid.set_cursor(row, grid.cursor_col());
     uint64_t half = grid.visible_row_count() / 2;
     grid.scroll_to_row(row > half ? row - half : 0);
+}
+
+void Session::start_catalog() {
+    schema_.clear();
+    schema_pending_ = false;
+    sidebar_selected_ = kNoNode;
+    sidebar_message_[0] = 0;
+    sidebar_view_.set_row_count(0);
+    bool ok = false;
+    if (kind_ == DbKind::Sqlite) {
+        ok = catalog_.load_sqlite(sqlite_path_);
+    } else if (kind_ == DbKind::Postgres) {
+        ok = catalog_.load_postgres(server_url_);
+    } else if (kind_ == DbKind::Mysql) {
+        ok = catalog_.load_mysql(server_url_);
+    }
+    if (ok) {
+        schema_pending_ = true;
+    } else {
+        const StrView why = catalog_.error();
+        copy_utf8(sidebar_message_, sizeof(sidebar_message_), why.ptr ? why.ptr : "", why.len);
+    }
+    apply_viewports();
+}
+
+void Session::finish_catalog() {
+    if (catalog_.state() == LoadState::Failed && catalog_.retry_without_view_columns()) {
+        return;
+    }
+    schema_pending_ = false;
+    if (catalog_.state() != LoadState::Done || !schema_.build(catalog_.store(), kind_ == DbKind::Sqlite)) {
+        const StrView why = catalog_.error();
+        const char* text = why.len > 0 ? why.ptr : "Could not read the objects of this database";
+        copy_utf8(sidebar_message_, sizeof(sidebar_message_), text, why.len > 0 ? why.len : strlen(text));
+        schema_.clear();
+    }
+    schema_.set_filter(StrView{filter_, filter_len_});
+    open_home_schema();
+    select_shown_table();
+    sync_sidebar();
+}
+
+// Keeps the sidebar on the table the SQLite database tab shows, also after ⌘] and ⌘[.
+void Session::select_shown_table() {
+    if (kind_ != DbKind::Sqlite) {
+        return;
+    }
+    const StrView shown = source_.table_name(table_index_);
+    for (uint32_t i = 0; i < schema_.node_count(); i++) {
+        const SchemaNode& node = schema_.node(i);
+        if (schema_.object_of(i) == i && node.label.len == shown.len &&
+            (shown.len == 0 || memcmp(node.label.ptr, shown.ptr, shown.len) == 0)) {
+            sidebar_select(i);
+            return;
+        }
+    }
+}
+
+// Opens the groups of the database the connection names, where the user most likely starts.
+void Session::open_home_schema() {
+    char decoded[kServerUrlCap];
+    StrView home = {nullptr, 0};
+    if (kind_ == DbKind::Mysql) {
+        MysqlUrl url{};
+        const char* why = nullptr;
+        if (parse_mysql_url(StrView{server_url_, static_cast<uint32_t>(strlen(server_url_))}, decoded, sizeof(decoded),
+                            &url, &why) &&
+            url.database != nullptr) {
+            home = StrView{url.database, static_cast<uint32_t>(strlen(url.database))};
+        }
+    } else if (kind_ == DbKind::Postgres) {
+        home = StrView{"public", 6};
+    }
+    for (uint32_t i = 0; home.len > 0 && i < schema_.node_count(); i += schema_.node(i).subtree) {
+        const SchemaNode& node = schema_.node(i);
+        if (node.kind == SchemaNodeKind::Schema && node.label.len == home.len &&
+            memcmp(node.label.ptr, home.ptr, home.len) == 0) {
+            for (uint32_t g = i + 1; g < i + node.subtree; g += schema_.node(g).subtree) {
+                schema_.set_expanded(g, true);
+            }
+            break;
+        }
+    }
+    memset_s(decoded, sizeof(decoded), 0, sizeof(decoded));
+}
+
+void Session::sync_sidebar() {
+    sidebar_view_.set_row_count(schema_.visible_count());
+    tabs_[active_].grid.mark_dirty();
+}
+
+void Session::set_sidebar_visible(bool visible) {
+    sidebar_visible_ = visible;
+    if (!visible) {
+        sidebar_focused_ = false;
+    }
+    apply_viewports();
+}
+
+void Session::set_sidebar_width(float width_pt) {
+    // The layout reads a width of 0 or less as no sidebar, so a drag past the window edge must stop at the minimum.
+    width_pt = std::max(width_pt, kSidebarMinWidthPt);
+    if (chrome_view_.viewport().width_pt > 0) {
+        width_pt = chrome_view_.layout(false, 0, width_pt).sidebar.w;
+    }
+    sidebar_width_pt_ = width_pt;
+    apply_viewports();
+}
+
+void Session::set_sidebar_focused(bool focused) {
+    focused = focused && sidebar_shown();
+    if (focused != sidebar_focused_) {
+        sidebar_focused_ = focused;
+        tabs_[active_].grid.mark_dirty();
+    }
+}
+
+uint32_t Session::sidebar_rows(SidebarRow* out, uint32_t capacity) {
+    const uint32_t first = sidebar_view_.first_visible_row();
+    const uint32_t total = schema_.visible_count();
+    uint32_t count = first < total ? total - first : 0;
+    count = std::min({count, capacity, sidebar_view_.visible_row_capacity(), kMaxSidebarBuildRows});
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t index = schema_.visible_node(first + i);
+        const SchemaNode& node = schema_.node(index);
+        SidebarIcon icon = SidebarIcon::Column;
+        StrView detail = node.detail;
+        switch (node.kind) {
+            case SchemaNodeKind::Schema:
+                icon = SidebarIcon::Schema;
+                break;
+            case SchemaNodeKind::Tables:
+            case SchemaNodeKind::Views: {
+                icon = SidebarIcon::Folder;
+                const uint32_t n = rova_format_u64_grouped(schema_.child_count(index), sidebar_counts_[i],
+                                                           sizeof(sidebar_counts_[i]));
+                detail = StrView{sidebar_counts_[i], n};
+                break;
+            }
+            case SchemaNodeKind::Table:
+                icon = SidebarIcon::Table;
+                break;
+            case SchemaNodeKind::View:
+                icon = SidebarIcon::View;
+                break;
+            case SchemaNodeKind::MatView:
+                icon = SidebarIcon::MatView;
+                break;
+            case SchemaNodeKind::Column:
+                icon = node.pk_position > 0 ? SidebarIcon::KeyColumn : SidebarIcon::Column;
+                break;
+        }
+        SidebarDisclosure disclosure = SidebarDisclosure::None;
+        if (schema_.has_children(index)) {
+            disclosure = schema_.expanded(index) ? SidebarDisclosure::Expanded : SidebarDisclosure::Collapsed;
+        }
+        out[i] = SidebarRow{node.label, detail, node.depth, icon, disclosure};
+    }
+    return count;
+}
+
+SidebarChrome Session::sidebar_chrome() const {
+    StrView message = {nullptr, 0};
+    if (schema_pending_) {
+        message = StrView{"Loading objects\xE2\x80\xA6", 18};
+    } else if (sidebar_message_[0]) {
+        message = StrView{sidebar_message_, static_cast<uint32_t>(strlen(sidebar_message_))};
+    } else if (schema_.visible_count() == 0) {
+        message = filter_len_ > 0 ? StrView{"No matches", 10} : StrView{"No tables or views", 18};
+    }
+    const uint32_t row = schema_.row_of(sidebar_selected_);
+    return SidebarChrome{StrView{filter_, filter_len_},
+                         sidebar_focused_ ? StrView{"Type to filter", 14} : StrView{"Filter", 6}, message,
+                         row == kNoNode ? kNoSidebarRow : row, sidebar_focused_};
+}
+
+void Session::sidebar_select(uint32_t node) {
+    sidebar_selected_ = node;
+    const uint32_t row = schema_.row_of(node);
+    if (row != kNoNode) {
+        sidebar_view_.scroll_to_row(row);
+    }
+    tabs_[active_].grid.mark_dirty();
+}
+
+void Session::sidebar_click(uint32_t row, bool on_disclosure, uint32_t clicks) {
+    set_sidebar_focused(true);
+    if (row >= schema_.visible_count()) {
+        return;
+    }
+    const uint32_t node = schema_.visible_node(row);
+    sidebar_select(node);
+    const bool container = schema_.object_of(node) == kNoNode;
+    if (on_disclosure || (clicks == 2 && container)) {
+        schema_.set_expanded(node, !schema_.expanded(node));
+        sync_sidebar();
+    } else if (clicks == 2) {
+        open_object(schema_.object_of(node));
+    }
+}
+
+void Session::sidebar_move(int64_t rows) {
+    const uint32_t count = schema_.visible_count();
+    if (count == 0) {
+        return;
+    }
+    const uint32_t current = schema_.row_of(sidebar_selected_);
+    int64_t next = current == kNoNode ? (rows > 0 ? -1 : static_cast<int64_t>(count)) : static_cast<int64_t>(current);
+    next = std::clamp<int64_t>(next + rows, 0, static_cast<int64_t>(count) - 1);
+    sidebar_select(schema_.visible_node(static_cast<uint32_t>(next)));
+}
+
+void Session::sidebar_move_to_end(bool last) {
+    const uint32_t count = schema_.visible_count();
+    if (count > 0) {
+        sidebar_select(schema_.visible_node(last ? count - 1 : 0));
+    }
+}
+
+void Session::sidebar_left() {
+    const uint32_t node = sidebar_selected_;
+    if (schema_.row_of(node) == kNoNode) {
+        sidebar_move(1);
+        return;
+    }
+    const bool forced_open = filter_len_ > 0 && schema_.object_of(node) == kNoNode;
+    if (schema_.has_children(node) && schema_.expanded(node) && !forced_open) {
+        schema_.set_expanded(node, false);
+        sync_sidebar();
+        return;
+    }
+    const uint32_t parent = schema_.node(node).parent;
+    if (parent != kNoNode && schema_.row_of(parent) != kNoNode) {
+        sidebar_select(parent);
+    }
+}
+
+void Session::sidebar_right() {
+    const uint32_t node = sidebar_selected_;
+    if (schema_.row_of(node) == kNoNode) {
+        sidebar_move(1);
+        return;
+    }
+    if (!schema_.has_children(node)) {
+        return;
+    }
+    if (!schema_.expanded(node)) {
+        schema_.set_expanded(node, true);
+        sync_sidebar();
+    } else if (schema_.row_of(node + 1) != kNoNode) {
+        sidebar_select(node + 1);
+    }
+}
+
+bool Session::sidebar_activate() {
+    const uint32_t node = sidebar_selected_;
+    if (schema_.row_of(node) == kNoNode) {
+        return false;
+    }
+    const uint32_t object = schema_.object_of(node);
+    if (object != kNoNode) {
+        return open_object(object);
+    }
+    schema_.set_expanded(node, !schema_.expanded(node));
+    sync_sidebar();
+    return true;
+}
+
+bool Session::open_object(uint32_t node) {
+    if (schema_.object_of(node) != node || node == kNoNode) {
+        return false;
+    }
+    const StrView name = schema_.node(node).label;
+    if (kind_ == DbKind::Sqlite) {
+        int32_t found = source_.find_table(name);
+        if (found < 0) {
+            // The table list of the database tab is read at open, so a table created since is only in the catalog.
+            SqliteSource probe;
+            if (probe.open(sqlite_path_) && probe.find_table(name) >= 0 && source_.open(sqlite_path_)) {
+                found = source_.find_table(name);
+            }
+        }
+        if (found < 0) {
+            snprintf(error_, sizeof(error_), "The table is gone, refresh the objects");
+            return false;
+        }
+        table_index_ = static_cast<uint32_t>(found);
+        error_[0] = 0;
+        const bool ok = load_current();
+        select_tab(kDatabaseTab);
+        return ok;
+    }
+    char sql[sizeof(server_sql_)];
+    uint32_t len = 0;
+    const SqlDialect dialect = kind_ == DbKind::Mysql ? SqlDialect::Mysql : SqlDialect::Postgres;
+    if (!select_all_sql(dialect, schema_.schema_of(node), name, sql, sizeof(sql), &len)) {
+        snprintf(error_, sizeof(error_), "The name is too long to query");
+        return false;
+    }
+    const bool ok = run_sql(sql);
+    copy_utf8(db_object_, sizeof(db_object_), name.ptr, name.len);
+    return ok;
+}
+
+void Session::sidebar_filter_input(StrView text) {
+    if (!sidebar_shown() || text.len == 0) {
+        return;
+    }
+    uint32_t room = kMaxSchemaFilter - filter_len_;
+    uint32_t n = std::min(text.len, room);
+    while (n > 0 && n < text.len && (static_cast<unsigned char>(text.ptr[n]) & 0xC0) == 0x80) {
+        n--;
+    }
+    if (n == 0) {
+        return;
+    }
+    memcpy(filter_ + filter_len_, text.ptr, n);
+    filter_len_ += n;
+    schema_.set_filter(StrView{filter_, filter_len_});
+    // The first match takes the selection, so Return opens it.
+    for (uint32_t row = 0; row < schema_.visible_count(); row++) {
+        const uint32_t node = schema_.visible_node(row);
+        if (schema_.object_of(node) == node) {
+            sidebar_selected_ = node;
+            break;
+        }
+    }
+    sidebar_view_.scroll_by(-sidebar_view_.scroll_y());
+    sync_sidebar();
+}
+
+void Session::sidebar_filter_backspace() {
+    if (filter_len_ == 0) {
+        return;
+    }
+    do {
+        filter_len_--;
+    } while (filter_len_ > 0 && (static_cast<unsigned char>(filter_[filter_len_]) & 0xC0) == 0x80);
+    schema_.set_filter(StrView{filter_, filter_len_});
+    sync_sidebar();
+    const uint32_t row = schema_.row_of(sidebar_selected_);
+    if (row != kNoNode) {
+        sidebar_view_.scroll_to_row(row);
+    }
+}
+
+bool Session::sidebar_filter_clear() {
+    if (filter_len_ == 0) {
+        return false;
+    }
+    filter_len_ = 0;
+    schema_.set_filter(StrView{filter_, 0});
+    sync_sidebar();
+    const uint32_t row = schema_.row_of(sidebar_selected_);
+    if (row != kNoNode) {
+        sidebar_view_.scroll_to_row(row);
+    }
+    return true;
+}
+
+bool Session::reload_schema() {
+    if (kind_ == DbKind::None) {
+        return false;
+    }
+    start_catalog();
+    return true;
 }
 
 }  // namespace rova

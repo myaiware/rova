@@ -84,12 +84,14 @@ bool prepare(const Options& options) {
 
     if (database) {
         uint64_t start = monotonic_ns();
-        while (session.busy()) {
+        // refresh() finishes the objects for the sidebar, which may load them a second time.
+        while (session.busy() || session.schema_loading()) {
             if (monotonic_ns() - start > kLoadTimeoutNs) {
                 fprintf(stderr, "rova: database load timed out after 30 s\n");
                 return false;
             }
             usleep(1000);
+            session.refresh();
         }
     }
     session.refresh();

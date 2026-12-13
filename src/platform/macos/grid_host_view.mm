@@ -123,6 +123,8 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     uint32_t _shownQuery;
     bool _draggingSplitter;
     CGFloat _splitterGrab;
+    bool _draggingSidebar;
+    CGFloat _sidebarGrab;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -647,6 +649,13 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
 
 #pragma mark Input
 
+- (BOOL)inSidebar:(NSPoint)point {
+    Session& session = app().session;
+    WorkspaceLayout layout = session.layout();
+    return session.sidebar_shown() && NSPointInRect(point, NSMakeRect(layout.sidebar.x, layout.sidebar.y,
+                                                                         layout.sidebar.w, layout.sidebar.h));
+}
+
 - (void)scrollWheel:(NSEvent*)event {
     double dx = event.scrollingDeltaX;
     double dy = event.scrollingDeltaY;
@@ -654,8 +663,40 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
         dx *= kRowHeightPt * 3;
         dy *= kRowHeightPt * 3;
     }
-    app().session.active_grid().scroll_by(-dx, -dy);
+    Session& session = app().session;
+    if ([self inSidebar:[self convertPoint:event.locationInWindow fromView:nil]]) {
+        session.sidebar_view().scroll_by(-dy);
+        session.active_grid().mark_dirty();
+    } else {
+        session.active_grid().scroll_by(-dx, -dy);
+    }
     [self wake];
+}
+
+// A click in the sidebar selects, opens or toggles; returns NO outside it.
+- (BOOL)sidebarMouseDown:(NSEvent*)event at:(NSPoint)point {
+    if (![self inSidebar:point]) {
+        return NO;
+    }
+    Session& session = app().session;
+    WorkspaceLayout layout = session.layout();
+    [self.window makeFirstResponder:self];
+    const float x = static_cast<float>(point.x - layout.sidebar.x);
+    const float y = static_cast<float>(point.y - layout.sidebar.y);
+    uint32_t row = 0;
+    bool on_disclosure = false;
+    const uint32_t active = session.active();
+    if (session.sidebar_view().hit_test(x, y, &row, &on_disclosure)) {
+        session.sidebar_click(row, on_disclosure, static_cast<uint32_t>(event.clickCount));
+    } else {
+        session.set_sidebar_focused(true);
+    }
+    if (session.active() != active) {
+        [self syncWorkspace];
+    }
+    session.active_grid().mark_dirty();
+    [self wake];
+    return YES;
 }
 
 - (void)mouseDown:(NSEvent*)event {
@@ -680,6 +721,10 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
             _draggingSplitter = true;
             _splitterGrab = point.y - layout.splitter.y;
             return;
+        case ChromeHitKind::SidebarSplitter:
+            _draggingSidebar = true;
+            _sidebarGrab = point.x - (layout.sidebar.x + layout.sidebar.w);
+            return;
         case ChromeHitKind::None:
             break;
     }
@@ -696,28 +741,104 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
         }
         return;
     }
+    if ([self sidebarMouseDown:event at:point]) {
+        return;
+    }
     [self.window makeFirstResponder:self];
+    session.set_sidebar_focused(false);
     GridView& grid = session.active_grid();
     uint64_t row;
     uint32_t col;
     if (session.shows_grid() && grid.hit_test_cell(x - layout.results.x, y - layout.results.y, &row, &col)) {
         grid.set_cursor(row, col);
-        [self wake];
     }
+    [self wake];
 }
 
 - (void)mouseDragged:(NSEvent*)event {
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    Session& session = app().session;
+    if (_draggingSidebar) {
+        session.set_sidebar_width(static_cast<float>(point.x - _sidebarGrab));
+        [self syncWorkspace];
+        return;
+    }
     if (!_draggingSplitter) {
         return;
     }
-    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    Session& session = app().session;
     session.set_editor_height(static_cast<float>(point.y - _splitterGrab) - session.layout().editor.y);
     [self syncWorkspace];
 }
 
 - (void)mouseUp:(NSEvent*)event {
     _draggingSplitter = false;
+    _draggingSidebar = false;
+}
+
+- (NSMenu*)menuForEvent:(NSEvent*)event {
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (![self inSidebar:point]) {
+        return nil;
+    }
+    Session& session = app().session;
+    WorkspaceLayout layout = session.layout();
+    uint32_t row = 0;
+    bool on_disclosure = false;
+    if (session.sidebar_view().hit_test(static_cast<float>(point.x - layout.sidebar.x),
+                                        static_cast<float>(point.y - layout.sidebar.y), &row, &on_disclosure)) {
+        session.sidebar_click(row, false, 1);
+    }
+    [self wake];
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    const uint32_t node = session.sidebar_selection();
+    const SchemaModel& schema = session.schema();
+    if (node != kNoNode && schema.object_of(node) == node) {
+        [menu addItemWithTitle:@"Open" action:@selector(openSidebarObject:) keyEquivalent:@""].target = self;
+    }
+    if (node != kNoNode) {
+        [menu addItemWithTitle:@"Copy Name" action:@selector(copy:) keyEquivalent:@""].target = self;
+    }
+    if (menu.numberOfItems > 0) {
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+    [menu addItemWithTitle:@"Refresh Objects" action:@selector(refreshObjects:) keyEquivalent:@""];
+    return menu;
+}
+
+- (void)openSidebarObject:(id)sender {
+    Session& session = app().session;
+    if (!session.open_object(session.schema().object_of(session.sidebar_selection()))) {
+        NSBeep();
+    }
+    [self syncWorkspace];
+}
+
+- (void)copy:(id)sender {
+    Session& session = app().session;
+    const uint32_t node = session.sidebar_selection();
+    if (!session.sidebar_focused() || node == kNoNode) {
+        NSBeep();
+        return;
+    }
+    const StrView label = session.schema().node(node).label;
+    NSString* text = [[NSString alloc] initWithBytes:label.ptr length:label.len encoding:NSUTF8StringEncoding];
+    if (text) {
+        [[NSPasteboard generalPasteboard] clearContents];
+        [[NSPasteboard generalPasteboard] setString:text forType:NSPasteboardTypeString];
+    }
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)item {
+    if (item.action == @selector(copy:)) {
+        return app().session.sidebar_focused() && app().session.sidebar_selection() != kNoNode;
+    }
+    return YES;
+}
+
+- (BOOL)resignFirstResponder {
+    app().session.set_sidebar_focused(false);
+    [self wake];
+    return YES;
 }
 
 // A middle click closes a query tab, as in a browser.
@@ -738,6 +859,11 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     if (layout.splitter.h > 0) {
         NSRect grab = NSMakeRect(layout.splitter.x, layout.splitter.y - 3, layout.splitter.w, layout.splitter.h + 6);
         [self addCursorRect:grab cursor:[NSCursor resizeUpDownCursor]];
+    }
+    if (layout.sidebar_splitter.w > 0) {
+        NSRect grab = NSMakeRect(layout.sidebar_splitter.x - 3, layout.sidebar_splitter.y, layout.sidebar_splitter.w + 6,
+                                 layout.sidebar_splitter.h);
+        [self addCursorRect:grab cursor:[NSCursor resizeLeftRightCursor]];
     }
 }
 
@@ -774,7 +900,57 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     [self wake];
 }
 
+// Keys for the focused sidebar; returns NO for keys it leaves to the grid.
+- (BOOL)sidebarCommand:(SEL)selector {
+    Session& session = app().session;
+    if (!session.sidebar_focused() || session.prompt_active()) {
+        return NO;
+    }
+    const uint32_t active = session.active();
+    const int64_t page = session.sidebar_view().page_rows();
+    if (selector == @selector(moveUp:)) {
+        session.sidebar_move(-1);
+    } else if (selector == @selector(moveDown:)) {
+        session.sidebar_move(1);
+    } else if (selector == @selector(moveLeft:)) {
+        session.sidebar_left();
+    } else if (selector == @selector(moveRight:)) {
+        session.sidebar_right();
+    } else if (selector == @selector(pageUp:) || selector == @selector(scrollPageUp:)) {
+        session.sidebar_move(-page);
+    } else if (selector == @selector(pageDown:) || selector == @selector(scrollPageDown:)) {
+        session.sidebar_move(page);
+    } else if (selector == @selector(moveToBeginningOfDocument:) || selector == @selector(scrollToBeginningOfDocument:)) {
+        session.sidebar_move_to_end(false);
+    } else if (selector == @selector(moveToEndOfDocument:) || selector == @selector(scrollToEndOfDocument:)) {
+        session.sidebar_move_to_end(true);
+    } else if (selector == @selector(insertNewline:)) {
+        if (!session.sidebar_activate()) {
+            NSBeep();
+        }
+    } else if (selector == @selector(deleteBackward:)) {
+        session.sidebar_filter_backspace();
+    } else if (selector == @selector(cancelOperation:)) {
+        if (!session.sidebar_filter_clear()) {
+            session.set_sidebar_focused(false);
+        }
+    } else if (selector == @selector(insertTab:)) {
+        session.set_sidebar_focused(false);
+    } else {
+        return NO;
+    }
+    if (session.active() != active) {
+        [self syncWorkspace];
+    }
+    session.active_grid().mark_dirty();
+    [self wake];
+    return YES;
+}
+
 - (void)doCommandBySelector:(SEL)selector {
+    if ([self sidebarCommand:selector]) {
+        return;
+    }
     Session& session = app().session;
     GridView& grid = session.active_grid();
     if (selector == @selector(moveUp:)) {
@@ -823,6 +999,11 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
         return;
     }
     Session& session = app().session;
+    if (session.sidebar_focused() && !session.prompt_active()) {
+        session.sidebar_filter_input(StrView{utf8, static_cast<uint32_t>(strlen(utf8))});
+        [self wake];
+        return;
+    }
     for (const char* p = utf8; *p; p++) {
         if (*p >= '0' && *p <= '9') {
             session.prompt_digit(*p);

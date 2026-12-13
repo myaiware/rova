@@ -1750,6 +1750,601 @@ static void addQuit(void) {
     });
 }
 
+static NSString* viewText(rova::StrView text) {
+    if (text.len == 0) {
+        return @"";
+    }
+    return [[NSString alloc] initWithBytes:text.ptr length:text.len encoding:NSUTF8StringEncoding] ?: @"?";
+}
+
+static NSView<NSTextInputClient>* gridView(void) {
+    return (NSView<NSTextInputClient>*)mainWindow().contentView;
+}
+
+// The sidebar rows from the top: label, detail, and * for a key column.
+static NSString* sidebarText(void) {
+    rova::Session& session = rova::app().session;
+    session.refresh();
+    rova::SidebarRow rows[64];
+    const uint32_t count = session.sidebar_rows(rows, 64);
+    NSMutableArray<NSString*>* out = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; i++) {
+        NSMutableString* row = [viewText(rows[i].label) mutableCopy];
+        if (rows[i].detail.len > 0) {
+            [row appendFormat:@" %@", viewText(rows[i].detail)];
+        }
+        if (rows[i].icon == rova::SidebarIcon::KeyColumn) {
+            [row appendString:@" *"];
+        }
+        [out addObject:row];
+    }
+    return [out componentsJoinedByString:@", "];
+}
+
+static NSString* sidebarSelection(void) {
+    rova::Session& session = rova::app().session;
+    const uint32_t node = session.sidebar_selection();
+    return node == rova::kNoNode ? @"" : viewText(session.schema().node(node).label);
+}
+
+static NSString* sidebarMessage(void) {
+    return viewText(rova::app().session.sidebar_chrome().message);
+}
+
+static NSString* shownTable(void) {
+    return viewText(rova::app().session.table_title());
+}
+
+static NSString* tabLabel(uint32_t index) {
+    rova::Session& session = rova::app().session;
+    session.refresh();
+    const rova::WorkspaceChrome chrome = session.workspace_chrome();
+    for (uint32_t i = 0; i < chrome.tab_count; i++) {
+        if (session.tab_at(i) == index) {
+            return viewText(chrome.tabs[i].label);
+        }
+    }
+    return @"";
+}
+
+// The first node of a kind named label, inside the subtree of node inside unless that is kNoNode.
+static uint32_t findNode(NSString* label, rova::SchemaNodeKind kind, uint32_t inside) {
+    const rova::SchemaModel& schema = rova::app().session.schema();
+    const uint32_t begin = inside == rova::kNoNode ? 0 : inside + 1;
+    const uint32_t end = inside == rova::kNoNode ? schema.node_count() : inside + schema.node(inside).subtree;
+    for (uint32_t i = begin; i < end && i < schema.node_count(); i++) {
+        if (schema.node(i).kind == kind && [viewText(schema.node(i).label) isEqualToString:label]) {
+            return i;
+        }
+    }
+    return rova::kNoNode;
+}
+
+typedef uint32_t (^NodeFinder)(void);
+
+static NodeFinder tableNamed(NSString* label) {
+    return ^uint32_t {
+        return findNode(label, rova::SchemaNodeKind::Table, rova::kNoNode);
+    };
+}
+
+static NSEvent* mouseAt(NSEventType type, NSPoint point, NSInteger clicks) {
+    return [NSEvent mouseEventWithType:type location:[gridView() convertPoint:point toView:nil] modifierFlags:0
+                             timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:mainWindow().windowNumber
+                               context:nil eventNumber:0 clickCount:clicks
+                              pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+}
+
+// A point on the row of a node, on its disclosure triangle or its label; NO until a frame drew the row, since the
+// sidebar finds triangles in what it drew last.
+static BOOL nodePoint(uint32_t node, BOOL disclosure, NSPoint* point) {
+    rova::Session& session = rova::app().session;
+    const rova::SchemaModel& schema = session.schema();
+    const uint32_t row = node == rova::kNoNode ? rova::kNoNode : schema.row_of(node);
+    if (row == rova::kNoNode) {
+        return NO;
+    }
+    const double y =
+        rova::kSidebarFilterHeightPt + (row + 0.5) * rova::kSidebarRowHeightPt - session.sidebar_view().scroll_y();
+    const double x = 8 + schema.node(node).depth * rova::kSidebarIndentPt + (disclosure ? 4 : 48);
+    uint32_t hit = 0;
+    bool onDisclosure = false;
+    if (!session.sidebar_view().hit_test(static_cast<float>(x), static_cast<float>(y), &hit, &onDisclosure) ||
+        hit != row || onDisclosure != static_cast<bool>(disclosure)) {
+        return NO;
+    }
+    const rova::WorkspaceLayout layout = session.layout();
+    *point = NSMakePoint(layout.sidebar.x + x, layout.sidebar.y + y);
+    return YES;
+}
+
+// Clicks the row of a node once or twice like the mouse, scrolled into view first; fails after about 1 s without
+// that row.
+static Step clickNode(NodeFinder which, BOOL disclosure, NSInteger clicks, NSString* row) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t node = which();
+        const uint32_t at = node == rova::kNoNode ? rova::kNoNode : session.schema().row_of(node);
+        if (at != rova::kNoNode) {
+            const double before = session.sidebar_view().scroll_y();
+            session.sidebar_view().scroll_to_row(at);
+            if (session.sidebar_view().scroll_y() != before) {
+                session.active_grid().mark_dirty();
+                ((void (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("wake"));
+            }
+        }
+        NSPoint point;
+        if (!nodePoint(node, disclosure, &point)) {
+            if (!ticks(20)) {
+                return NO;
+            }
+            gWait = 0;
+            expect(NO, [NSString stringWithFormat:@"%@ to click (rows %@)", row, sidebarText()]);
+            return YES;
+        }
+        gWait = 0;
+        for (NSInteger click = 1; click <= clicks; click++) {
+            [gridView() mouseDown:mouseAt(NSEventTypeLeftMouseDown, point, click)];
+            [gridView() mouseUp:mouseAt(NSEventTypeLeftMouseUp, point, click)];
+        }
+        return YES;
+    };
+}
+
+// Arrows, Return and Esc go through the event queue while the grid has the keyboard of the key window, like a key
+// press; otherwise the command they stand for goes to the view.
+static void pressKey(unichar key, unsigned short keyCode, SEL command) {
+    NSWindow* window = mainWindow();
+    if (NSApp.keyWindow != window || window.firstResponder != gridView()) {
+        [gridView() doCommandBySelector:command];
+        return;
+    }
+    NSString* text = [NSString stringWithCharacters:&key length:1];
+    const NSEventModifierFlags flags = key >= 0xF700 ? NSEventModifierFlagFunction | NSEventModifierFlagNumericPad : 0;
+    const NSEventType types[] = {NSEventTypeKeyDown, NSEventTypeKeyUp};
+    for (NSEventType type : types) {
+        [NSApp postEvent:[NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags
+                                         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                                           context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO
+                                           keyCode:keyCode]
+                 atStart:NO];
+    }
+}
+
+static Step press(unichar key, unsigned short keyCode, SEL command) {
+    return ^BOOL {
+        pressKey(key, keyCode, command);
+        return YES;
+    };
+}
+
+// Waits about 1 s for the sidebar rows and selection, either nil to skip it, then checks them.
+static Step waitSidebar(NSString* rows, NSString* selected, NSString* what) {
+    return ^BOOL {
+        const BOOL match = (!rows || [sidebarText() isEqualToString:rows]) &&
+                           (!selected || [sidebarSelection() isEqualToString:selected]);
+        if (!match && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        if (!match) {
+            say(@"sidebar rows %@, selected %@", sidebarText(), sidebarSelection());
+        }
+        expect(match, what);
+        return YES;
+    };
+}
+
+// Waits up to 10 s for the objects of the open database.
+static Step waitCatalog(NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        if (session.schema_loading() && !ticks(200)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(!session.schema_loading() && session.schema().node_count() > 0 && sidebarMessage().length == 0,
+               [NSString stringWithFormat:@"%@ (%@%@)", what, sidebarText(), sidebarMessage()]);
+        return YES;
+    };
+}
+
+// Waits for the database tab to load, then checks the end of its label, its first column and its row count.
+static Step waitDatabaseTab(NSString* label, NSString* column, uint64_t rows, NSString* what) {
+    return ^BOOL {
+        if (!loaded()) {
+            return NO;
+        }
+        rova::Session& session = rova::app().session;
+        NSString* shown = tabLabel(rova::kDatabaseTab);
+        const BOOL match = session.active() == rova::kDatabaseTab && [shown hasSuffix:label] &&
+                           [columnName(0) isEqualToString:column] && dbStore().row_count() == rows;
+        if (!match && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        say(@"database tab %@, column %@, %llu rows %s", shown, columnName(0), (unsigned long long)dbStore().row_count(),
+            session.error());
+        expect(match, what);
+        return YES;
+    };
+}
+
+// Drags the sidebar splitter by dx once a frame drew it where the layout puts it.
+static Step dragSidebar(CGFloat dx) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        const rova::WorkspaceLayout layout = session.layout();
+        const NSPoint grab = NSMakePoint(layout.sidebar_splitter.x + layout.sidebar_splitter.w / 2,
+                                         layout.sidebar_splitter.y + layout.sidebar_splitter.h / 2);
+        if (session.chrome_view().hit_test(static_cast<float>(grab.x), static_cast<float>(grab.y)).kind !=
+            rova::ChromeHitKind::SidebarSplitter) {
+            if (!ticks(20)) {
+                return NO;
+            }
+            gWait = 0;
+            expect(NO, @"the sidebar splitter takes the mouse");
+            return YES;
+        }
+        gWait = 0;
+        const NSPoint to = NSMakePoint(grab.x + dx, grab.y);
+        [gridView() mouseDown:mouseAt(NSEventTypeLeftMouseDown, grab, 1)];
+        [gridView() mouseDragged:mouseAt(NSEventTypeLeftMouseDragged, to, 1)];
+        [gridView() mouseUp:mouseAt(NSEventTypeLeftMouseUp, to, 1)];
+        gVars[@"dragged from"] = @(layout.sidebar.w);
+        return YES;
+    };
+}
+
+static BOOL execSqlite(NSString* path, const char* sql) {
+    sqlite3* db = nullptr;
+    char* error = nullptr;
+    BOOL ok = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK;
+    if (ok) {
+        sqlite3_busy_timeout(db, 2000);
+        ok = sqlite3_exec(db, sql, nullptr, nullptr, &error) == SQLITE_OK;
+    }
+    if (!ok) {
+        say(@"sqlite: %s", error ? error : sqlite3_errmsg(db));
+    }
+    sqlite3_free(error);
+    sqlite3_close(db);
+    return ok;
+}
+
+static NSString* mysqlUrlWithDatabase(NSString* url, NSString* database) {
+    NSURLComponents* components = [NSURLComponents componentsWithString:url];
+    NSMutableCharacterSet* allowed = [NSCharacterSet.URLPathAllowedCharacterSet mutableCopy];
+    [allowed removeCharactersInString:@"/"];
+    components.percentEncodedPath =
+        [@"/" stringByAppendingString:[database stringByAddingPercentEncodingWithAllowedCharacters:allowed]];
+    return components.string;
+}
+
+// A query tab creates a schema with a space in its name; the sidebar shows it, a double click runs SELECT * on its
+// table in the database tab, and the query tab drops the schema again. MySQL reopens with the new database in the
+// URL, whose groups then start open.
+static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
+    NSString* schema = [NSString stringWithFormat:@"rova ui %d", getpid()];
+    NSString* quoted = [NSString stringWithFormat:mysql ? @"`%@`" : @"\"%@\"", schema];
+    NSArray<NSString*>* setup = @[
+        [NSString stringWithFormat:@"CREATE %@ %@", mysql ? @"DATABASE" : @"SCHEMA", quoted],
+        [NSString stringWithFormat:@"CREATE TABLE %@.people (id int PRIMARY KEY, name varchar(20) NOT NULL)", quoted],
+        [NSString stringWithFormat:@"INSERT INTO %@.people VALUES (1, 'Lan'), (2, 'Minh')", quoted],
+    ];
+    NSString* drop = [NSString stringWithFormat:@"DROP %@ %@%@", mysql ? @"DATABASE" : @"SCHEMA", quoted,
+                                                mysql ? @"" : @" CASCADE"];
+    NSString* select = [NSString stringWithFormat:@"SELECT * FROM %@.%@", quoted, mysql ? @"`people`" : @"\"people\""];
+    NSString* tabKey = [name stringByAppendingString:@" query tab"];
+    BOOL (^open)(NSString*) = ^BOOL(NSString* target) {
+        rova::Session& session = rova::app().session;
+        const bool ok = mysql ? session.open_mysql(target.UTF8String, "SELECT 1 AS one")
+                              : session.open_postgres(target.UTF8String, "SELECT 1 AS one");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return ok;
+    };
+    NodeFinder schemaNode = ^uint32_t {
+        return findNode(schema, rova::SchemaNodeKind::Schema, rova::kNoNode);
+    };
+    NodeFinder tablesGroup = ^uint32_t {
+        const uint32_t at = schemaNode();
+        return at == rova::kNoNode ? rova::kNoNode : findNode(@"Tables", rova::SchemaNodeKind::Tables, at);
+    };
+    NodeFinder people = ^uint32_t {
+        const uint32_t at = schemaNode();
+        return at == rova::kNoNode ? rova::kNoNode : findNode(@"people", rova::SchemaNodeKind::Table, at);
+    };
+    add([name stringByAppendingString:@" open"], ^BOOL {
+        expect(open(url), [NSString stringWithFormat:@"the %@ connection opens", name]);
+        return YES;
+    });
+    add([name stringByAppendingString:@" catalog"], waitCatalog([name stringByAppendingString:@" objects show"]));
+    add([name stringByAppendingString:@" new query"], ^BOOL {
+        return loaded() && menuAction(@"Query", @"New Query");
+    });
+    add([name stringByAppendingString:@" editor"], waitEditor([name stringByAppendingString:@" query tab for the setup"]));
+    for (NSUInteger i = 0; i < setup.count; i++) {
+        add([NSString stringWithFormat:@"%@ setup %lu", name, (unsigned long)i], ^BOOL {
+            rova::Session& session = rova::app().session;
+            if (i == 0) {
+                gVars[tabKey] = @(session.active());
+            } else if (!queryDone()) {
+                return NO;
+            } else {
+                expect(session.active_tab().store.load_state() == rova::LoadState::Done,
+                       [NSString stringWithFormat:@"%@: %@", setup[i - 1], workspaceStatus()]);
+            }
+            setEditorText(setup[i], NSMakeRange(0, 0));
+            return menuAction(@"Query", @"Run Query");
+        });
+    }
+    add([name stringByAppendingString:@" setup done"], ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        expect(rova::app().session.active_tab().store.load_state() == rova::LoadState::Done,
+               [NSString stringWithFormat:@"%@: %@", setup.lastObject, workspaceStatus()]);
+        if (mysql) {
+            expect(open(mysqlUrlWithDatabase(url, schema)), @"MySQL reopens on the new database");
+            return YES;
+        }
+        return menuAction(@"View", @"Refresh Objects");
+    });
+    add([name stringByAppendingString:@" refreshed"], waitCatalog([name stringByAppendingString:@" objects again"]));
+    add([name stringByAppendingString:@" schema"], ^BOOL {
+        const rova::SchemaModel& tree = rova::app().session.schema();
+        const uint32_t group = tablesGroup();
+        expect(schemaNode() != rova::kNoNode && tree.expanded(schemaNode()) && group != rova::kNoNode &&
+                   tree.child_count(group) == 1,
+               [NSString stringWithFormat:@"the new schema shows with one table (%@)", sidebarText()]);
+        if (mysql) {
+            expect(group != rova::kNoNode && tree.expanded(group), @"the database the URL names starts with its groups open");
+        }
+        return YES;
+    });
+    if (!mysql) {
+        add([name stringByAppendingString:@" open group"], clickNode(tablesGroup, YES, 1, @"the Tables triangle"));
+    }
+    add([name stringByAppendingString:@" double click"], clickNode(people, NO, 2, @"the people row"));
+    add([name stringByAppendingString:@" opened"],
+        waitDatabaseTab(@" › people", @"id", 2, [name stringByAppendingString:@" double click runs the table"]));
+    add([name stringByAppendingString:@" select"], ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([viewText(session.server_sql()) isEqualToString:select],
+               [NSString stringWithFormat:@"the database tab runs %@ (%@)", select, viewText(session.server_sql())]);
+        shoot(mainWindow(), [NSString stringWithFormat:@"23_%@", name]);
+        session.select_tab([gVars[tabKey] unsignedIntValue]);
+        ((void (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("syncWorkspace"));
+        return YES;
+    });
+    add([name stringByAppendingString:@" drop"], ^BOOL {
+        if (!editorShown()) {
+            return NO;
+        }
+        setEditorText(drop, NSMakeRange(0, 0));
+        return menuAction(@"Query", @"Run Query");
+    });
+    add([name stringByAppendingString:@" dropped"], ^BOOL {
+        if (!queryDone()) {
+            return NO;
+        }
+        expect(rova::app().session.active_tab().store.load_state() == rova::LoadState::Done,
+               [NSString stringWithFormat:@"%@: %@", drop, workspaceStatus()]);
+        menuAction(@"File", @"Close Query");
+        if (mysql) {
+            expect(open(url), @"MySQL reopens on the database it started with");
+            return YES;
+        }
+        return menuAction(@"View", @"Refresh Objects");
+    });
+    add([name stringByAppendingString:@" refreshed after drop"], waitCatalog([name stringByAppendingString:@" objects after the drop"]));
+    add([name stringByAppendingString:@" gone"], ^BOOL {
+        expect(schemaNode() == rova::kNoNode, @"Refresh Objects drops the schema from the tree");
+        return menuAction(@"File", @"Close Database");
+    });
+}
+
+// The schema browser on a copy of the SQLite file: mouse, keys, type to filter, the context menu, Refresh Objects,
+// the View menu and the splitter; with ROVA_TEST_PG_CONNINFO or ROVA_TEST_MYSQL_URL also a schema on that server.
+static void addBrowse(void) {
+    NSString* path = [gDir stringByAppendingPathComponent:@"browse.db"];
+    add(@"open sqlite", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(!session.sidebar_shown() && session.layout().sidebar.w == 0, @"no sidebar without a database");
+        expect(!menuEnabled(@"View", @"Hide Sidebar") && !menuEnabled(@"View", @"Refresh Objects"),
+               @"the sidebar items need a database");
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        expect([[NSFileManager defaultManager] copyItemAtPath:@(getenv("ROVA_UI_SQLITE") ?: "") toPath:path error:nil],
+               @"a copy of the SQLite file");
+        expect(session.open_sqlite(path.fileSystemRepresentation, nullptr), @"the SQLite file opens");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return YES;
+    });
+    add(@"catalog", waitCatalog(@"the sidebar reads the objects"));
+    add(@"tree", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const rova::WorkspaceLayout layout = session.layout();
+        expect([sidebarText() isEqualToString:@"Tables 2, notes, people"],
+               [@"a flat tree of the tables: " stringByAppendingString:sidebarText()]);
+        expect([shownTable() isEqualToString:@"notes"] && [sidebarSelection() isEqualToString:@"notes"],
+               @"the sidebar selects the table the database tab shows");
+        expect(layout.sidebar.w == rova::kSidebarDefaultWidthPt && layout.results.x >= layout.sidebar.x + layout.sidebar.w,
+               @"the results start right of the sidebar");
+        expect(!session.sidebar_focused() && [viewText(session.sidebar_chrome().placeholder) isEqualToString:@"Filter"],
+               @"the sidebar starts without the keyboard");
+        shoot(mainWindow(), @"20_browse");
+        return YES;
+    });
+    add(@"click", clickNode(tableNamed(@"people"), NO, 1, @"the people row"));
+    add(@"selected", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([sidebarSelection() isEqualToString:@"people"] && session.sidebar_focused() &&
+                   mainWindow().firstResponder == gridView(),
+               @"a click selects the row and gives the sidebar the keyboard");
+        expect([shownTable() isEqualToString:@"notes"], @"a single click leaves the database tab alone");
+        return YES;
+    });
+    add(@"double click", clickNode(tableNamed(@"people"), NO, 2, @"the people row"));
+    add(@"opened", waitDatabaseTab(@"browse.db › people", @"id", 3, @"a double click opens the table"));
+    add(@"triangle", clickNode(tableNamed(@"people"), YES, 1, @"the people triangle"));
+    add(@"columns", waitSidebar(@"Tables 2, notes, people, id INTEGER *, name TEXT, city TEXT", @"people",
+                                @"the triangle shows the columns with their types and the key"));
+    add(@"down", press(NSDownArrowFunctionKey, 125, @selector(moveDown:)));
+    add(@"on a column", waitSidebar(nil, @"id", @"↓ moves to the first column"));
+    add(@"left", press(NSLeftArrowFunctionKey, 123, @selector(moveLeft:)));
+    add(@"on its table", waitSidebar(nil, @"people", @"← on a column goes to its table"));
+    add(@"left again", press(NSLeftArrowFunctionKey, 123, @selector(moveLeft:)));
+    add(@"closed", waitSidebar(@"Tables 2, notes, people", @"people", @"← on an open table closes it"));
+    add(@"up", press(NSUpArrowFunctionKey, 126, @selector(moveUp:)));
+    add(@"on notes", waitSidebar(nil, @"notes", @"↑ moves up a row"));
+    add(@"return", press('\r', 36, @selector(insertNewline:)));
+    add(@"notes opened", waitDatabaseTab(@"browse.db › notes", @"id", 0, @"Return opens the selected table"));
+    add(@"type", ^BOOL {
+        rova::Session& session = rova::app().session;
+        [gridView() insertText:@"PEO" replacementRange:NSMakeRange(NSNotFound, 0)];
+        expect([sidebarText() isEqualToString:@"Tables 2, people"] && [sidebarSelection() isEqualToString:@"people"],
+               [@"typing filters by name, ignoring case, and selects the first match: " stringByAppendingString:sidebarText()]);
+        expect([viewText(session.sidebar_chrome().filter) isEqualToString:@"PEO"] &&
+                   [viewText(session.sidebar_chrome().placeholder) isEqualToString:@"Type to filter"],
+               @"the filter line shows what was typed");
+        [gridView() insertText:@"x" replacementRange:NSMakeRange(NSNotFound, 0)];
+        expect(sidebarText().length == 0 && [sidebarMessage() isEqualToString:@"No matches"],
+               @"a filter without matches says so");
+        [gridView() doCommandBySelector:@selector(deleteBackward:)];
+        expect([sidebarText() isEqualToString:@"Tables 2, people"], @"Backspace takes the last character back");
+        shoot(mainWindow(), @"21_filter");
+        pressKey(0x1B, 53, @selector(cancelOperation:));
+        return YES;
+    });
+    add(@"esc", waitSidebar(@"Tables 2, notes, people", nil, @"Esc clears the filter"));
+    add(@"esc again", ^BOOL {
+        expect(rova::app().session.sidebar_focused(), @"the sidebar keeps the keyboard after clearing the filter");
+        pressKey(0x1B, 53, @selector(cancelOperation:));
+        return YES;
+    });
+    add(@"grid keyboard", ^BOOL {
+        const bool focused = rova::app().session.sidebar_focused();
+        if (focused && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(!focused, @"a second Esc gives the keyboard back to the grid");
+        return menuAction(@"View", @"Filter Objects");
+    });
+    add(@"filter objects", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.sidebar_focused() && mainWindow().firstResponder == gridView(),
+               @"Filter Objects gives the sidebar the keyboard");
+        [gridView() insertText:@"no" replacementRange:NSMakeRange(NSNotFound, 0)];
+        expect([sidebarText() isEqualToString:@"Tables 2, notes"], @"typing then filters at once");
+        [gridView() doCommandBySelector:@selector(cancelOperation:)];
+        return YES;
+    });
+    add(@"context menu", ^BOOL {
+        NSPoint point;
+        if (!nodePoint(tableNamed(@"people")(), NO, &point)) {
+            if (!ticks(20)) {
+                return NO;
+            }
+            gWait = 0;
+            expect(NO, [@"a people row for the context menu: " stringByAppendingString:sidebarText()]);
+            return YES;
+        }
+        gWait = 0;
+        NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
+        NSArray<NSString*>* titles = [menu.itemArray valueForKey:@"title"];
+        expect([titles isEqualToArray:@[ @"Open", @"Copy Name", @"", @"Refresh Objects" ]] &&
+                   [sidebarSelection() isEqualToString:@"people"],
+               [@"a right click selects the row and offers its actions: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        NSMenuItem* item = [menu itemWithTitle:@"Open"];
+        if (item) {
+            [NSApp sendAction:item.action to:item.target from:item];
+        }
+        return YES;
+    });
+    add(@"opened from the menu", waitDatabaseTab(@"browse.db › people", @"id", 3, @"Open in the context menu opens the table"));
+    add(@"new objects", ^BOOL {
+        expect(execSqlite(path, "CREATE TABLE Zeta (k INTEGER PRIMARY KEY); "
+                                "CREATE VIEW adults AS SELECT name FROM people WHERE id > 1"),
+               @"another connection adds a table and a view");
+        return menuAction(@"View", @"Refresh Objects");
+    });
+    add(@"refreshed", waitCatalog(@"Refresh Objects reads the objects again"));
+    add(@"new tree", ^BOOL {
+        expect([sidebarText() isEqualToString:@"Tables 3, notes, people, Zeta, Views 1, adults"],
+               [@"the new objects show, sorted as Next Table steps: " stringByAppendingString:sidebarText()]);
+        expect([sidebarSelection() isEqualToString:@"people"], @"the shown table stays selected");
+        return YES;
+    });
+    add(@"open new table", clickNode(tableNamed(@"Zeta"), NO, 2, @"the Zeta row"));
+    add(@"new table opened", waitDatabaseTab(@"browse.db › Zeta", @"k", 0, @"a table created after the file was opened opens too"));
+    add(@"next table", ^BOOL {
+        return menuAction(@"Query", @"Next Table");
+    });
+    add(@"stepped", waitDatabaseTab(@"browse.db › adults", @"name", 2, @"Next Table goes on to the view"));
+    add(@"stepped selection", waitSidebar(nil, @"adults", @"the sidebar selection follows Next Table"));
+    add(@"drop objects", ^BOOL {
+        expect(execSqlite(path, "DROP VIEW adults; DROP TABLE Zeta"), @"another connection drops them again");
+        return menuAction(@"View", @"Refresh Objects");
+    });
+    add(@"refreshed again", waitCatalog(@"Refresh Objects reads the objects once more"));
+    add(@"old tree", waitSidebar(@"Tables 2, notes, people", nil, @"the dropped objects leave the tree"));
+    add(@"hide", ^BOOL {
+        NSMenuItem* item = [[NSApp.mainMenu itemWithTitle:@"View"].submenu itemAtIndex:0];
+        expect([item.keyEquivalent isEqualToString:@"s"] &&
+                   item.keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagControl),
+               @"Hide Sidebar is ⌃⌘S");
+        gVars[@"sidebar width"] = @(rova::app().session.layout().sidebar.w);
+        return menuAction(@"View", @"Hide Sidebar");
+    });
+    add(@"hidden", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const rova::WorkspaceLayout layout = session.layout();
+        expect(!session.sidebar_shown() && layout.sidebar.w == 0 && layout.results.x == 0,
+               @"Hide Sidebar gives the results the whole width");
+        shoot(mainWindow(), @"22_hidden");
+        return menuAction(@"View", @"Show Sidebar");
+    });
+    add(@"shown", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.sidebar_shown() && session.layout().sidebar.w == [gVars[@"sidebar width"] floatValue],
+               @"Show Sidebar brings it back at its width");
+        return YES;
+    });
+    add(@"drag wider", dragSidebar(100));
+    add(@"wider", ^BOOL {
+        expect(rova::app().session.layout().sidebar.w == [gVars[@"dragged from"] floatValue] + 100,
+               [NSString stringWithFormat:@"dragging the splitter widens the sidebar (%.1f)", rova::app().session.layout().sidebar.w]);
+        return YES;
+    });
+    add(@"drag narrower", dragSidebar(-1000));
+    add(@"narrowest", ^BOOL {
+        expect(rova::app().session.layout().sidebar.w == rova::kSidebarMinWidthPt,
+               [NSString stringWithFormat:@"the sidebar keeps its minimum width (%.1f)", rova::app().session.layout().sidebar.w]);
+        return YES;
+    });
+    add(@"drag back", dragSidebar(rova::kSidebarDefaultWidthPt - rova::kSidebarMinWidthPt));
+    add(@"close database", ^BOOL {
+        expect(rova::app().session.layout().sidebar.w == rova::kSidebarDefaultWidthPt, @"the splitter drags back");
+        return menuAction(@"File", @"Close Database");
+    });
+    add(@"no sidebar", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(!session.sidebar_shown() && session.layout().sidebar.w == 0 && session.schema().node_count() == 0,
+               @"Close Database takes the sidebar and its tree away");
+        return YES;
+    });
+    const char* pg = getenv("ROVA_TEST_PG_CONNINFO");
+    if (pg && *pg) {
+        addServerBrowse(@"postgres", NO, @(pg));
+    }
+    const char* my = getenv("ROVA_TEST_MYSQL_URL");
+    if (my && *my) {
+        addServerBrowse(@"mysql", YES, @(my));
+    }
+}
+
 // Removes what failed runs left under the scratch service; it fails instead of showing a Keychain prompt.
 static void purgeKeychain(void) {
     NSString* service = @(getenv("ROVA_KEYCHAIN_SERVICE"));
@@ -1837,6 +2432,8 @@ static BOOL buildScenario(NSString* which) {
         addQuery();
     } else if ([which isEqualToString:@"quit"]) {
         addQuit();
+    } else if ([which isEqualToString:@"browse"]) {
+        addBrowse();
     } else if ([which isEqualToString:@"cleanup"]) {
         addCleanup();
     } else {

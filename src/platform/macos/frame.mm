@@ -19,6 +19,12 @@ static PassTarget make_target(id<MTLTexture> texture, id<CAMetalDrawable> drawab
     return target;
 }
 
+// Rows handed to the sidebar each frame; static so a frame allocates nothing.
+static SidebarRow* session_sidebar_rows() {
+    static SidebarRow rows[kMaxSidebarBuildRows];
+    return rows;
+}
+
 bool render_grid_frame(MetalRenderer& renderer, Session& session, id<MTLTexture> texture,
                        id<CAMetalDrawable> drawable, uint32_t width_px, uint32_t height_px, bool wait,
                        GridFrameInfo* info) {
@@ -31,14 +37,27 @@ bool render_grid_frame(MetalRenderer& renderer, Session& session, id<MTLTexture>
     ChromeView& chrome = session.chrome_view();
     WorkspaceLayout layout = session.layout();
     GridView& grid = session.active_grid();
-    // One pass: the grid at the results origin, then the chrome over anything the grid drew past it.
+    // One pass: the grid and the sidebar at their origins, then the chrome over anything they drew past their panes.
     const GridChrome no_chrome = {nullptr, 0, {nullptr, 0}};
     constexpr uint32_t kChromeQuads = 1024;
+    constexpr uint32_t kSidebarQuads = 16384;
+    const float scale = chrome.viewport().scale;
+    const bool sidebar_shown = session.sidebar_shown() && layout.sidebar.w > 0;
     uint32_t quads = 0;
     if (session.shows_grid()) {
-        quads = grid.build(atlas, no_chrome, slot.quads, slot.capacity - kChromeQuads);
-        const float scale = chrome.viewport().scale;
+        quads = grid.build(atlas, no_chrome, slot.quads,
+                           slot.capacity - kChromeQuads - (sidebar_shown ? kSidebarQuads : 0));
         offset_quads(slot.quads, quads, std::round(layout.results.x * scale), std::round(layout.results.y * scale));
+    }
+    if (sidebar_shown) {
+        SidebarView& sidebar = session.sidebar_view();
+        SidebarRow* rows = session_sidebar_rows();
+        const uint32_t count = session.sidebar_rows(rows, kMaxSidebarBuildRows);
+        const uint32_t built = sidebar.build(atlas, session.sidebar_chrome(), rows, count, slot.quads + quads,
+                                             slot.capacity - kChromeQuads - quads);
+        offset_quads(slot.quads + quads, built, std::round(layout.sidebar.x * scale),
+                     std::round(layout.sidebar.y * scale));
+        quads += built;
     }
     quads += chrome.build(atlas, session.workspace_chrome(), layout, slot.quads + quads, slot.capacity - quads);
     const float viewport[4] = {0, 0, static_cast<float>(width_px), static_cast<float>(height_px)};
