@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/edit_set.hpp"
 #include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "db/catalog.hpp"
+#include "db/edit_sql.hpp"
 #include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
 #include "db/pg_session.hpp"
@@ -69,6 +71,28 @@ public:
     bool table_of(uint32_t index, StrView* schema, StrView* object) const;
     // Sorts a table tab by a column of its result: ascending, then descending, then in the table's own order.
     bool sort_table(uint32_t index, uint32_t col);
+    // Cell edits of a table tab, kept until they are applied or discarded. A cell takes an edit once the rows
+    // finished loading, when the object is a table with a primary key in the result and the cell holds no blob.
+    bool can_edit_cell(uint32_t index, uint64_t row, uint32_t col) { return edit_refusal(index, row, col) == nullptr; }
+    // Why a cell takes no edit, or null when it does.
+    const char* edit_refusal(uint32_t index, uint64_t row, uint32_t col);
+    // The text a cell shows: its pending edit, or else its stored value.
+    bool cell_text(uint32_t index, uint64_t row, uint32_t col, StrView* text, bool* null);
+    // An edit back to the stored value drops the pending one. False with the reason as the tab's note.
+    bool edit_cell(uint32_t index, uint64_t row, uint32_t col, StrView text, bool null);
+    bool revert_cell(uint32_t index, uint64_t row, uint32_t col);
+    bool cell_edited(uint32_t index, uint64_t row, uint32_t col) const;
+    uint32_t pending_edits(uint32_t index) const;
+    // Table tabs holding edits, for the quit question.
+    uint32_t tabs_with_pending_edits() const;
+    // Refused while the edits are being applied, since the worker reads their bytes.
+    bool discard_edits(uint32_t index);
+    // Writes the edits of a table tab in one transaction on its connection, then loads the rows again. A failed
+    // or stopped apply rolls back and keeps the edits.
+    bool apply_edits(uint32_t index);
+    bool applying_edits(uint32_t index) const { return is_table_tab(index) && query(index).applying; }
+    // The edits the grid of a table tab draws, null for other tabs.
+    const EditSet* edits_of(uint32_t index) const { return is_table_tab(index) ? &query(index).edits : nullptr; }
     // Refused while the tab runs; a query never cancels the one before it.
     bool run_query(uint32_t index, StrView sql);
     // Asks the server to stop and returns at once.
@@ -205,6 +229,15 @@ private:
         char object[256] = {};
         char sort_column[256] = {};
         char filter[2048] = {};
+        EditSet edits;
+        EditTarget target;
+        // The UPDATE statements of an apply, released once it ended.
+        Arena batch;
+        EditBatch edit_batch;
+        bool applying = false;
+        // bind_result ran for the rows on screen.
+        bool target_checked = false;
+        uint32_t updated = 0;
     };
 
     bool load_current();
@@ -220,12 +253,16 @@ private:
     void set_error(StrView message);
     bool open_server(DbKind kind, const char* url, const char* sql);
     bool run_table(uint32_t index);
+    // True, with a note, while edits wait that a new result would leave pointing at the wrong rows.
+    bool edits_pending(uint32_t index);
     bool same_connection(const QueryTab& q) const;
     uint32_t visible_tabs(uint32_t* out) const;
     QueryTab& query(uint32_t index) { return queries_[index - kFirstQueryTab]; }
     const QueryTab& query(uint32_t index) const { return queries_[index - kFirstQueryTab]; }
     static const RunSummary& summary_of(const QueryTab& q);
     static bool running_of(const QueryTab& q);
+    static const EditResult& edit_result_of(const QueryTab& q);
+    void finish_apply(uint32_t index);
     void close_finished_commits();
     bool commit_went_through(uint32_t index) const;
     struct Text;

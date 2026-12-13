@@ -38,6 +38,8 @@ constexpr NSInteger kTagRollback = 21;
 constexpr NSInteger kTagToggleSidebar = 22;
 constexpr NSInteger kTagRefreshObjects = 23;
 constexpr NSInteger kTagFilterObjects = 24;
+constexpr NSInteger kTagApplyChanges = 25;
+constexpr NSInteger kTagDiscardChanges = 26;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -199,6 +201,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_item(query, @"Run Query", @selector(runQuery:), @"r", NSEventModifierFlagCommand, self, kTagRun);
     add_item(query, @"Stop Query", @selector(stopQuery:), @".", NSEventModifierFlagCommand, self, kTagStop);
     [query addItem:[NSMenuItem separatorItem]];
+    add_item(query, @"Apply Changes", @selector(applyChanges:), @"s", NSEventModifierFlagCommand, self, kTagApplyChanges);
+    add_item(query, @"Discard Changes", @selector(discardChanges:), @"", 0, self, kTagDiscardChanges);
+    [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Begin Transaction", @selector(beginTransaction:), @"", 0, self, kTagBegin);
     add_item(query, @"Commit", @selector(commitTransaction:), @"", 0, self, kTagCommit);
     add_item(query, @"Rollback", @selector(rollbackTransaction:), @"", 0, self, kTagRollback);
@@ -279,6 +284,11 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return session.is_table_tab(session.active()) || (has_db && session.active() == kDatabaseTab);
         case kTagStop:
             return session.query_running(session.active());
+        case kTagApplyChanges:
+        case kTagDiscardChanges:
+            // An open cell field counts, so ⌘S while typing keeps the text and applies it.
+            return (session.pending_edits(session.active()) > 0 || [_view editingCell]) &&
+                   !session.query_running(session.active());
         case kTagBegin:
             return session.has_editor(session.active()) && !session.query_running(session.active()) &&
                    !session.has_open_transaction(session.active());
@@ -472,6 +482,20 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [_view wake];
 }
 
+- (void)applyChanges:(id)sender {
+    [_view endCellEdit:YES];
+    Session& session = app().session;
+    session.apply_edits(session.active());
+    [_view wake];
+}
+
+- (void)discardChanges:(id)sender {
+    [_view endCellEdit:NO];
+    Session& session = app().session;
+    session.discard_edits(session.active());
+    [_view wake];
+}
+
 - (void)beginTransaction:(id)sender {
     [self runTransactionCommand:TxCommand::Begin];
 }
@@ -486,7 +510,8 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 // Closing the window quits, so open transactions get the quit question while the window can still stay.
 - (BOOL)windowShouldClose:(NSWindow*)sender {
-    if (sender == _window && app().session.open_transaction_count() > 0) {
+    if (sender == _window &&
+        (app().session.open_transaction_count() > 0 || app().session.tabs_with_pending_edits() > 0)) {
         [NSApp terminate:sender];
         return NO;
     }
@@ -495,6 +520,20 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
     Session& session = app().session;
+    [_view endCellEdit:YES];
+    const uint32_t edited = session.tabs_with_pending_edits();
+    if (edited > 0) {
+        NSAlert* alert = [[NSAlert alloc] init];
+        alert.messageText = edited == 1 ? @"A table tab has changes that were not applied"
+                                        : [NSString stringWithFormat:@"%u table tabs have changes that were not applied", edited];
+        alert.informativeText = @"Quitting discards them. Apply Changes (\u2318S) writes them to the database.";
+        [alert addButtonWithTitle:@"Discard and Quit"];
+        [alert addButtonWithTitle:@"Cancel"];
+        alert.window.identifier = @"edits.quit.alert";
+        if ([alert runModal] != NSAlertFirstButtonReturn) {
+            return NSTerminateCancel;
+        }
+    }
     uint32_t open = session.open_transaction_count();
     if (open == 0) {
         return NSTerminateNow;

@@ -139,7 +139,10 @@ void EditTarget::clear() {
 bool EditTarget::bind_result(const TableStore& result) {
     bound_ = false;
     if (!assigned_) {
-        reason_ = "No table is open";
+        // A failed assign keeps its own reason.
+        if (reason_[0] == '\0') {
+            reason_ = "No table is open";
+        }
         return false;
     }
     if (!is_table_) {

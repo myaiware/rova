@@ -14,4 +14,8 @@
 - (void)closeQueryAtIndex:(uint32_t)index;
 // Asks first when the tab holds an open transaction: commit, roll back or keep the tab.
 - (void)requestCloseQueryAtIndex:(uint32_t)index;
+// The field over a cell of a table tab is open.
+- (BOOL)editingCell;
+// Ends an edit in the field over a cell, recording the text when commit is set.
+- (void)endCellEdit:(BOOL)commit;
 @end

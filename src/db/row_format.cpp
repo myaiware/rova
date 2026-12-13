@@ -103,6 +103,21 @@ bool numeric_literal(StrView t) {
     return i == t.len;
 }
 
+// A typed value keeps the number kind of its column only when it reads as a number.
+Cell shown_cell(TableStore& store, const EditSet* edits, uint64_t row, uint32_t col) {
+    const PendingEdit* e = edits != nullptr ? edits->find(row, col) : nullptr;
+    if (e == nullptr) {
+        return store.cell(row, col);
+    }
+    const StrView value{e->value, e->len};
+    if (e->kind == CellKind::Null) {
+        return Cell{StrView{"", 0}, CellKind::Null};
+    }
+    const CellKind column = store.column(col).kind;
+    const bool number = (column == CellKind::Integer || column == CellKind::Real) && numeric_literal(value);
+    return Cell{value, number ? column : CellKind::Text};
+}
+
 void put_literal(Writer& w, SqlDialect dialect, const Cell& cell) {
     if (cell.kind == CellKind::Null) {
         w.put("NULL", 4);
@@ -182,17 +197,17 @@ bool emit(Arena& out, StrView* text, Fill fill) {
 
 }  // namespace
 
-bool copy_cell_text(TableStore& store, uint64_t row, uint32_t col, Arena& out, StrView* text) {
+bool copy_cell_text(TableStore& store, uint64_t row, uint32_t col, Arena& out, StrView* text, const EditSet* edits) {
     if (row >= store.row_count() || col >= store.column_count()) {
         return false;
     }
     return emit(out, text, [&](Writer& w) {
-        put_shown(w, store.cell(row, col));
+        put_shown(w, shown_cell(store, edits, row, col));
         return true;
     });
 }
 
-bool copy_row_tsv(TableStore& store, uint64_t row, Arena& out, StrView* text) {
+bool copy_row_tsv(TableStore& store, uint64_t row, Arena& out, StrView* text, const EditSet* edits) {
     if (row >= store.row_count() || store.column_count() == 0) {
         return false;
     }
@@ -201,14 +216,14 @@ bool copy_row_tsv(TableStore& store, uint64_t row, Arena& out, StrView* text) {
             if (c > 0) {
                 w.put('\t');
             }
-            put_tsv_field(w, store.cell(row, c));
+            put_tsv_field(w, shown_cell(store, edits, row, c));
         }
         return true;
     });
 }
 
 bool copy_row_insert(SqlDialect dialect, TableStore& store, uint64_t row, StrView schema, StrView table, Arena& out,
-                     StrView* text) {
+                     StrView* text, const EditSet* edits) {
     if (row >= store.row_count() || store.column_count() == 0) {
         return false;
     }
@@ -237,7 +252,7 @@ bool copy_row_insert(SqlDialect dialect, TableStore& store, uint64_t row, StrVie
             if (c > 0) {
                 w.put(", ", 2);
             }
-            put_literal(w, dialect, store.cell(row, c));
+            put_literal(w, dialect, shown_cell(store, edits, row, c));
         }
         w.put(");", 2);
         return true;

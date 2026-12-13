@@ -442,6 +442,7 @@ bool Session::run_query(uint32_t index, StrView sql) {
     }
     t.grid.attach(&t.store);
     q.ran = true;
+    q.target_checked = false;
     q.tx_before = before;
     q.started_ns = monotonic_ns();
     q.finished_ns = 0;
@@ -478,7 +479,15 @@ bool Session::close_tab(uint32_t index) {
     q.note[0] = 0;
     q.table = false;
     q.rerun = false;
+    q.edits.clear(true);
+    q.target.clear();
+    q.batch.release();
+    q.edit_batch = EditBatch{};
+    q.applying = false;
+    q.target_checked = false;
+    q.updated = 0;
     Tab& t = tabs_[index];
+    t.grid.set_edits(nullptr);
     t.grid.attach(nullptr);
     t.store.release();
     t.present = false;
@@ -516,6 +525,12 @@ const RunSummary& Session::summary_of(const QueryTab& q) {
 
 bool Session::running_of(const QueryTab& q) {
     return q.kind == DbKind::Mysql ? q.mysql.running() : q.kind == DbKind::Postgres ? q.pg.running() : q.sqlite.running();
+}
+
+const EditResult& Session::edit_result_of(const QueryTab& q) {
+    return q.kind == DbKind::Mysql      ? q.mysql.edit_result()
+           : q.kind == DbKind::Postgres ? q.pg.edit_result()
+                                        : q.sqlite.edit_result();
 }
 
 bool Session::run_transaction_command(uint32_t index, TxCommand command) {
@@ -851,6 +866,21 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
             }
         }
 
+        if (q.table && q.updated > 0) {
+            s.str(kSep);
+            s.u64(q.updated);
+            s.str(q.updated == 1 ? " row updated" : " rows updated");
+        }
+        if (q.table && q.edits.count() > 0) {
+            s.str(kSep);
+            s.u64(q.edits.count());
+            if (q.applying) {
+                s.str(q.edits.count() == 1 ? " change, applying\xE2\x80\xA6" : " changes, applying\xE2\x80\xA6");
+            } else {
+                s.str(q.edits.count() == 1 ? " change, \xE2\x8C\x98S applies" : " changes, \xE2\x8C\x98S applies");
+            }
+        }
+
         Buf p{out->placeholder, kPlaceholderCap, 0};
         if (q.table) {
             // The filter field covers the strip where the grid writes its own error, so a failed load shows here.
@@ -921,6 +951,10 @@ bool Session::refresh() {
     for (uint32_t i = 0; i < query_count_; i++) {
         uint32_t index = query_order_[i];
         QueryTab& q = query(index);
+        if (q.applying && !query_running(index)) {
+            finish_apply(index);
+            changed = true;
+        }
         if (q.ran && q.finished_ns == 0 && !query_running(index)) {
             q.finished_ns = now;
             q.note[0] = 0;
@@ -1335,6 +1369,8 @@ int32_t Session::open_table_tab(uint32_t node) {
     }
     QueryTab& q = query(static_cast<uint32_t>(opened));
     q.table = true;
+    q.target.assign(query_dialect(static_cast<uint32_t>(opened)), schema_, node);
+    tabs_[opened].grid.set_edits(&q.edits);
     q.sort_desc = false;
     memcpy(q.schema, schema.ptr, schema.len);
     q.schema[schema.len] = 0;
@@ -1349,6 +1385,7 @@ int32_t Session::open_table_tab(uint32_t node) {
 
 bool Session::run_table(uint32_t index) {
     QueryTab& q = query(index);
+    q.updated = 0;
     const SqlDialect dialect = query_dialect(index);
     StrView condition{q.filter, static_cast<uint32_t>(strlen(q.filter))};
     const TableCondition check = check_table_condition(dialect, condition);
@@ -1375,7 +1412,7 @@ bool Session::run_table(uint32_t index) {
 }
 
 bool Session::reload_table(uint32_t index) {
-    if (!is_table_tab(index)) {
+    if (!is_table_tab(index) || edits_pending(index)) {
         return false;
     }
     QueryTab& q = query(index);
@@ -1388,7 +1425,7 @@ bool Session::reload_table(uint32_t index) {
 }
 
 bool Session::set_table_filter(uint32_t index, StrView condition) {
-    if (!is_table_tab(index)) {
+    if (!is_table_tab(index) || edits_pending(index)) {
         return false;
     }
     QueryTab& q = query(index);
@@ -1421,8 +1458,196 @@ bool Session::table_of(uint32_t index, StrView* schema, StrView* object) const {
     return true;
 }
 
-bool Session::sort_table(uint32_t index, uint32_t col) {
+bool Session::edits_pending(uint32_t index) {
+    if (query(index).edits.count() == 0) {
+        return false;
+    }
+    set_query_note(index, "Apply (\xE2\x8C\x98S) or discard the changes first");
+    tabs_[index].grid.mark_dirty();
+    return true;
+}
+
+const char* Session::edit_refusal(uint32_t index, uint64_t row, uint32_t col) {
     if (!is_table_tab(index)) {
+        return "Only a table tab edits its rows";
+    }
+    QueryTab& q = query(index);
+    if (q.applying) {
+        return "The changes are being applied, \xE2\x8C\x98. stops them";
+    }
+    TableStore& store = tabs_[index].store;
+    const LoadState state = store.load_state();
+    if (running_of(q) || state == LoadState::Loading) {
+        return "Wait for the rows to load";
+    }
+    if ((state != LoadState::Done && state != LoadState::Truncated) || !store.schema_ready()) {
+        return "Reload the table (\xE2\x8C\x98R) to edit its rows";
+    }
+    if (row >= store.row_count() || col >= store.column_count()) {
+        return "There is no cell there";
+    }
+    if (!q.target_checked) {
+        q.target_checked = true;
+        q.target.bind_result(store);
+    }
+    if (!q.target.bound()) {
+        return q.target.reason();
+    }
+    if (!EditTarget::column_editable(store, col) || store.cell(row, col).kind == CellKind::Blob) {
+        return "A blob cannot be edited as text";
+    }
+    return nullptr;
+}
+
+bool Session::cell_text(uint32_t index, uint64_t row, uint32_t col, StrView* text, bool* null) {
+    if (!is_table_tab(index)) {
+        return false;
+    }
+    TableStore& store = tabs_[index].store;
+    if (!store.schema_ready() || row >= store.row_count() || col >= store.column_count()) {
+        return false;
+    }
+    if (const PendingEdit* e = query(index).edits.find(row, col)) {
+        *text = StrView{e->value, e->len};
+        *null = e->kind == CellKind::Null;
+        return true;
+    }
+    const Cell cell = store.cell(row, col);
+    *null = cell.kind == CellKind::Null;
+    *text = *null ? StrView{"", 0} : cell.text;
+    return true;
+}
+
+bool Session::edit_cell(uint32_t index, uint64_t row, uint32_t col, StrView text, bool null) {
+    if (const char* why = edit_refusal(index, row, col)) {
+        set_query_note(index, why);
+        return false;
+    }
+    QueryTab& q = query(index);
+    q.updated = 0;
+    const Cell stored = tabs_[index].store.cell(row, col);
+    const bool same = null ? stored.kind == CellKind::Null
+                           : stored.kind != CellKind::Null && stored.text.len == text.len &&
+                                 (text.len == 0 || memcmp(stored.text.ptr, text.ptr, text.len) == 0);
+    if (same) {
+        q.edits.remove(row, col);
+    } else if (!q.edits.set(row, col, text, null)) {
+        set_query_note(index, q.edits.refusal() == EditRefusal::NulByte ? "A value cannot hold a NUL character"
+                                                                         : "Too many changes, apply them first");
+        return false;
+    }
+    q.note[0] = 0;
+    tabs_[index].grid.mark_dirty();
+    return true;
+}
+
+bool Session::revert_cell(uint32_t index, uint64_t row, uint32_t col) {
+    if (!is_table_tab(index) || query(index).applying || !query(index).edits.remove(row, col)) {
+        return false;
+    }
+    tabs_[index].grid.mark_dirty();
+    return true;
+}
+
+bool Session::cell_edited(uint32_t index, uint64_t row, uint32_t col) const {
+    return is_table_tab(index) && query(index).edits.find(row, col) != nullptr;
+}
+
+uint32_t Session::pending_edits(uint32_t index) const {
+    return is_table_tab(index) ? query(index).edits.count() : 0;
+}
+
+uint32_t Session::tabs_with_pending_edits() const {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        n += pending_edits(query_order_[i]) > 0 ? 1 : 0;
+    }
+    return n;
+}
+
+bool Session::discard_edits(uint32_t index) {
+    if (!is_table_tab(index) || query(index).applying) {
+        return false;
+    }
+    query(index).edits.clear(true);
+    query(index).note[0] = 0;
+    tabs_[index].grid.mark_dirty();
+    return true;
+}
+
+bool Session::apply_edits(uint32_t index) {
+    if (!is_table_tab(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    Tab& t = tabs_[index];
+    t.grid.mark_dirty();
+    if (q.edits.count() == 0 || q.applying) {
+        return false;
+    }
+    if (running_of(q)) {
+        set_query_note(index, "A query is running, \xE2\x8C\x98. stops it");
+        return false;
+    }
+    if (!q.target_checked) {
+        q.target_checked = true;
+        q.target.bind_result(t.store);
+    }
+    if (!q.target.bound()) {
+        set_query_note(index, q.target.reason());
+        return false;
+    }
+    if (!build_edit_batch(q.target, q.edits, t.store, q.batch, &q.edit_batch)) {
+        set_query_note(index, q.edit_batch.error);
+        q.batch.release();
+        return false;
+    }
+    bool ok = false;
+    StrView why{nullptr, 0};
+    if (q.kind == DbKind::Sqlite) {
+        ok = q.sqlite.apply_async(&q.edit_batch);
+        why = q.sqlite.error();
+    } else if (q.kind == DbKind::Postgres) {
+        ok = q.pg.apply_async(&q.edit_batch);
+        why = q.pg.error();
+    } else if (q.kind == DbKind::Mysql) {
+        ok = q.mysql.apply_async(&q.edit_batch);
+        why = q.mysql.error();
+    }
+    if (!ok) {
+        copy_utf8(q.note, sizeof(q.note), why.ptr ? why.ptr : "Could not apply the changes", why.ptr ? why.len : 27);
+        q.batch.release();
+        q.edit_batch = EditBatch{};
+        return false;
+    }
+    q.applying = true;
+    q.updated = 0;
+    q.note[0] = 0;
+    return true;
+}
+
+void Session::finish_apply(uint32_t index) {
+    QueryTab& q = query(index);
+    q.applying = false;
+    const EditResult& r = edit_result_of(q);
+    q.batch.release();
+    q.edit_batch = EditBatch{};
+    if (r.committed) {
+        const uint32_t applied = r.applied;
+        q.edits.clear(true);
+        run_table(index);
+        q.updated = applied;
+    } else if (r.cancelled) {
+        set_query_note(index, "Stopped, no change was applied");
+    } else {
+        const StrView message = first_line(StrView{r.message, static_cast<uint32_t>(strlen(r.message))});
+        copy_utf8(q.note, sizeof(q.note), message.ptr, message.len);
+    }
+    tabs_[index].grid.mark_dirty();
+}
+
+bool Session::sort_table(uint32_t index, uint32_t col) {
+    if (!is_table_tab(index) || edits_pending(index)) {
         return false;
     }
     TableStore& store = tabs_[index].store;

@@ -1598,6 +1598,23 @@ static void test_row_format() {
           text.len > sizeof kMysqlTail &&
           std::memcmp(text.ptr + text.len - (sizeof kMysqlTail - 1), kMysqlTail, sizeof kMysqlTail - 1) == 0);
 
+    EditSet edits;
+    CHECK(edits.set(0, 0, StrView{"7", 1}, false) && edits.set(0, 1, StrView{nullptr, 0}, true) &&
+          edits.set(0, 2, StrView{"cheap", 5}, false) && edits.set(0, 3, StrView{"x\ty", 3}, false) &&
+          edits.set(1, 0, StrView{"", 0}, false));
+    CHECK(copy_cell_text(t, 0, 0, out, &text, &edits) && eq(text, "7"));
+    CHECK(copy_cell_text(t, 0, 1, out, &text, &edits) && text.len == 0);
+    CHECK(copy_cell_text(t, 0, 5, out, &text, &edits) && text.len == 0);
+    CHECK(copy_row_tsv(t, 0, out, &text, &edits) && eq(text, "7\t\tcheap\t\"x\ty\"\t0x00ff41\t"));
+    CHECK(copy_row_insert(SqlDialect::Postgres, t, 0, StrView{"s", 1}, StrView{"t", 1}, out, &text, &edits));
+    CHECK(eq(text, "INSERT INTO \"s\".\"t\" (\"id\", \"na\"\"me\", \"price\", \"note\", \"data\", \"gone\") VALUES "
+                   "(7, NULL, 'cheap', 'x\ty', '\\x00ff41', NULL);"));
+    CHECK(copy_row_insert(SqlDialect::Sqlite, t, 1, StrView{"", 0}, StrView{"t", 1}, out, &text, &edits) &&
+          std::strncmp(text.ptr + std::strlen("INSERT INTO \"t\" (\"id\", \"na\"\"me\", \"price\", \"note\", \"data\", "
+                                              "\"gone\") VALUES ("),
+                       "'', '', '1e'", 12) == 0);
+    edits.clear(true);
+
     const char* tmp = std::getenv("TMPDIR");
     char path[1024];
     std::snprintf(path, sizeof path, "%s/rova_row_format_%d.db", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp",
@@ -2332,6 +2349,18 @@ static void test_edit_sql() {
     TableStore dup;
     CHECK(fill_result(dup, twice, 3, twice_cells, 1) && !target.bind_result(dup));
     CHECK(target.bind_result(result));
+    {
+        static char long_key[300];
+        std::memset(long_key, 'k', sizeof long_key - 1);
+        const char* const long_rows[][kCatalogColumns] = {{q, "long", "table", long_key, "integer", "1", "1"}};
+        TableStore long_cat;
+        SchemaModel long_model;
+        CHECK(fill_catalog(long_cat, long_rows, 1) && long_model.build(long_cat, false));
+        EditTarget too_long;
+        CHECK(!too_long.assign(SqlDialect::Sqlite, long_model, find_node(long_model, "long", SchemaNodeKind::Table)) &&
+              !too_long.bind_result(result) && std::strstr(too_long.reason(), "too large") != nullptr);
+        long_cat.release();
+    }
 
     EditSet edits;
     CHECK(edits.set(0, 2, sv("it's \\ x"), false));

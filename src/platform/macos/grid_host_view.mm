@@ -134,6 +134,14 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     // One filter field for every table tab, like the editor; _filterTab is the tab whose filter it shows.
     NSTextField* _filterField;
     uint32_t _filterTab;
+    // The field over the cell being edited; the tab is identified by its query number, which outlives a slot.
+    NSTextField* _cellField;
+    uint32_t _cellTab;
+    uint32_t _cellNumber;
+    uint64_t _cellRow;
+    uint32_t _cellCol;
+    NSString* _cellStart;
+    bool _cellEnding;
     Arena _copyBuffer;
 }
 
@@ -338,6 +346,13 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
             [self.window makeFirstResponder:self];
         }
     }
+    if ([self editingCell]) {
+        if (active != _cellTab || session.query_number(active) != _cellNumber) {
+            [self endCellEdit:YES];
+        } else {
+            [self positionCellField];
+        }
+    }
     _shownTab = active;
     [self.window invalidateCursorRectsForView:self];
     session.active_grid().mark_dirty();
@@ -348,9 +363,12 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     Session& session = app().session;
     uint32_t active = session.active();
     if (session.is_table_tab(active)) {
-        session.reload_table(active);
-        session.active_grid().mark_dirty();
-        [self wake];
+        [self endCellEdit:YES];
+        [self afterDiscardingEditsOf:active verb:@"Reload" then:^{
+            app().session.reload_table(active);
+            app().session.tab(active).grid.mark_dirty();
+            [self wake];
+        }];
         return;
     }
     if (!session.is_query_tab(active)) {
@@ -387,6 +405,18 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 
 - (void)requestCloseQueryAtIndex:(uint32_t)index {
     Session& session = app().session;
+    if (session.applying_edits(index)) {
+        session.set_query_note(index, "The changes are being applied, \u2318. stops them");
+        [self wake];
+        return;
+    }
+    if (session.pending_edits(index) > 0) {
+        [self endCellEdit:YES];
+        [self afterDiscardingEditsOf:index verb:@"Close" then:^{
+            [self requestCloseQueryAtIndex:index];
+        }];
+        return;
+    }
     if (!session.has_open_transaction(index)) {
         [self closeQueryAtIndex:index];
         return;
@@ -430,6 +460,168 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
                           [self closeQueryAtIndex:at];
                       }
                   }];
+}
+
+// Runs the block at once, or once the user agreed to drop the pending edits of a table tab.
+- (void)afterDiscardingEditsOf:(uint32_t)index verb:(NSString*)verb then:(void (^)(void))block {
+    Session& session = app().session;
+    const uint32_t pending = session.pending_edits(index);
+    if (pending == 0) {
+        block();
+        return;
+    }
+    if (session.applying_edits(index)) {
+        session.set_query_note(index, "The changes are being applied, \u2318. stops them");
+        [self wake];
+        return;
+    }
+    if (self.window.attachedSheet) {
+        return;
+    }
+    const uint32_t number = session.query_number(index);
+    StrView schema{};
+    StrView object{};
+    session.table_of(index, &schema, &object);
+    NSString* name = [[NSString alloc] initWithBytes:object.ptr length:object.len encoding:NSUTF8StringEncoding];
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Discard %u %@ to %@?", pending,
+                                                   pending == 1 ? @"change" : @"changes", name ?: @"the table"];
+    alert.informativeText = @"They have not been applied. Apply Changes (\u2318S) writes them to the database.";
+    [alert addButtonWithTitle:[NSString stringWithFormat:@"Discard and %@", verb]].identifier = @"edits.discard";
+    [alert addButtonWithTitle:@"Cancel"].identifier = @"edits.cancel";
+    alert.window.identifier = @"edits.alert";
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      Session& s = app().session;
+                      if (s.query_number(index) != number || response != NSAlertFirstButtonReturn ||
+                          !s.discard_edits(index)) {
+                          // The filter field shows the filter in force again.
+                          if ([verb isEqualToString:@"Filter"]) {
+                              self->_filterTab = UINT32_MAX;
+                          }
+                          [self syncWorkspace];
+                          return;
+                      }
+                      block();
+                  }];
+}
+
+#pragma mark Cell editing
+
+- (BOOL)beginCellEdit {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    GridView& grid = session.active_grid();
+    const uint64_t row = grid.cursor_row();
+    const uint32_t col = grid.cursor_col();
+    StrView text{};
+    bool null = false;
+    if (const char* why = session.edit_refusal(active, row, col)) {
+        session.set_query_note(active, why);
+        [self wake];
+        return NO;
+    }
+    if (!session.cell_text(active, row, col, &text, &null)) {
+        return NO;
+    }
+    grid.set_cursor(row, col);
+    if (!_cellField) {
+        _cellField = [NSTextField textFieldWithString:@""];
+        _cellField.identifier = @"table.cell";
+        _cellField.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+        _cellField.bezeled = NO;
+        _cellField.bordered = YES;
+        _cellField.focusRingType = NSFocusRingTypeNone;
+        _cellField.cell.scrollable = YES;
+        _cellField.cell.wraps = NO;
+        _cellField.delegate = self;
+        [self addSubview:_cellField];
+    }
+    _cellField.stringValue = null ? @""
+                                  : [[NSString alloc] initWithBytes:text.ptr
+                                                              length:text.len
+                                                            encoding:NSUTF8StringEncoding] ?: @"";
+    _cellField.placeholderString = null ? @"NULL" : nil;
+    _cellStart = null ? nil : _cellField.stringValue;
+    _cellTab = active;
+    _cellNumber = session.query_number(active);
+    _cellRow = row;
+    _cellCol = col;
+    [self positionCellField];
+    _cellField.hidden = NO;
+    [self.window makeFirstResponder:_cellField];
+    [_cellField.currentEditor selectAll:nil];
+    [self wake];
+    return YES;
+}
+
+- (void)positionCellField {
+    Session& session = app().session;
+    RectPt r{};
+    if (!session.tab(_cellTab).grid.cell_rect(_cellRow, _cellCol, &r)) {
+        return;
+    }
+    const WorkspaceLayout layout = session.layout();
+    _cellField.frame = NSMakeRect(layout.results.x + r.x, layout.results.y + r.y, r.w, r.h);
+}
+
+- (BOOL)editingCell {
+    return _cellField && !_cellField.hidden;
+}
+
+// Ends the edit; commit records the typed text unless it is what the cell showed, so an untouched NULL stays NULL.
+- (void)endCellEdit:(BOOL)commit {
+    if (![self editingCell] || _cellEnding) {
+        return;
+    }
+    _cellEnding = true;
+    Session& session = app().session;
+    NSString* value = _cellField.stringValue ?: @"";
+    const bool unchanged = _cellStart ? [value isEqualToString:_cellStart] : value.length == 0;
+    if (commit && !unchanged && session.query_number(_cellTab) == _cellNumber) {
+        const char* utf8 = value.UTF8String ?: "";
+        const NSUInteger len = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        session.edit_cell(_cellTab, _cellRow, _cellCol, StrView{utf8, static_cast<uint32_t>(len)}, false);
+    }
+    const bool focused = _cellField.currentEditor != nil;
+    _cellField.hidden = YES;
+    if (focused) {
+        [self.window makeFirstResponder:self];
+    }
+    _cellEnding = false;
+    session.active_grid().mark_dirty();
+    [self wake];
+}
+
+- (void)controlTextDidEndEditing:(NSNotification*)note {
+    if (note.object == _cellField) {
+        [self endCellEdit:YES];
+    }
+}
+
+- (void)setCellNull:(id)sender {
+    Session& session = app().session;
+    GridView& grid = session.active_grid();
+    session.edit_cell(session.active(), grid.cursor_row(), grid.cursor_col(), StrView{nullptr, 0}, true);
+    [self wake];
+}
+
+- (void)setCellEmpty:(id)sender {
+    Session& session = app().session;
+    GridView& grid = session.active_grid();
+    session.edit_cell(session.active(), grid.cursor_row(), grid.cursor_col(), StrView{"", 0}, false);
+    [self wake];
+}
+
+- (void)revertCell:(id)sender {
+    Session& session = app().session;
+    GridView& grid = session.active_grid();
+    session.revert_cell(session.active(), grid.cursor_row(), grid.cursor_col());
+    [self wake];
+}
+
+- (void)editCell:(id)sender {
+    [self beginCellEdit];
 }
 
 #pragma mark Frame loop
@@ -724,6 +916,7 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         dy *= kRowHeightPt * 3;
     }
     Session& session = app().session;
+    [self endCellEdit:YES];
     if ([self inSidebar:[self convertPoint:event.locationInWindow fromView:nil]]) {
         session.sidebar_view().scroll_by(-dy);
         session.active_grid().mark_dirty();
@@ -815,12 +1008,19 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     // The header row has no hit test of its own, so the column comes from the first body row under it.
     if (session.is_table_tab(session.active()) && gy >= header_top && gy < header_top + kHeaderHeightPt &&
         grid.hit_test_cell(gx, header_top + kHeaderHeightPt + 0.5f, &row, &col)) {
-        session.sort_table(session.active(), col);
-        [self wake];
+        const uint32_t active = session.active();
+        [self afterDiscardingEditsOf:active verb:@"Sort" then:^{
+            app().session.sort_table(active, col);
+            [self wake];
+        }];
         return;
     }
     if (session.shows_grid() && grid.hit_test_cell(gx, gy, &row, &col)) {
         grid.set_cursor(row, col);
+        if (event.clickCount == 2 && session.is_table_tab(session.active())) {
+            [self beginCellEdit];
+            return;
+        }
     }
     [self wake];
 }
@@ -866,6 +1066,16 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (session.is_table_tab(session.active())) {
         [menu addItemWithTitle:@"Copy Row as INSERT" action:@selector(copyRowAsInsert:) keyEquivalent:@""].target =
             self;
+    }
+    if (session.can_edit_cell(session.active(), row, col)) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        [menu addItemWithTitle:@"Edit Cell" action:@selector(editCell:) keyEquivalent:@""].target = self;
+        [menu addItemWithTitle:@"Set to Empty String" action:@selector(setCellEmpty:) keyEquivalent:@""].target =
+            self;
+        [menu addItemWithTitle:@"Set to NULL" action:@selector(setCellNull:) keyEquivalent:@""].target = self;
+        if (session.cell_edited(session.active(), row, col)) {
+            [menu addItemWithTitle:@"Revert Change" action:@selector(revertCell:) keyEquivalent:@""].target = self;
+        }
     }
     return menu;
 }
@@ -919,17 +1129,19 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     }
     StrView text{};
     bool ok = false;
+    const EditSet* edits = session.edits_of(active);
     if (what == CopyWhat::Cell) {
-        ok = copy_cell_text(*store, grid.cursor_row(), grid.cursor_col(), _copyBuffer, &text);
+        ok = copy_cell_text(*store, grid.cursor_row(), grid.cursor_col(), _copyBuffer, &text, edits);
     } else if (what == CopyWhat::Row) {
-        ok = copy_row_tsv(*store, grid.cursor_row(), _copyBuffer, &text);
+        ok = copy_row_tsv(*store, grid.cursor_row(), _copyBuffer, &text, edits);
     } else {
         StrView schema{};
         StrView object{};
         const SqlDialect dialect = session.query_dialect(active);
         ok = session.table_of(active, &schema, &object) &&
              copy_row_insert(dialect, *store, grid.cursor_row(),
-                             dialect == SqlDialect::Sqlite ? StrView{nullptr, 0} : schema, object, _copyBuffer, &text);
+                             dialect == SqlDialect::Sqlite ? StrView{nullptr, 0} : schema, object, _copyBuffer, &text,
+                             edits);
     }
     NSString* string = ok ? [[NSString alloc] initWithBytes:text.ptr length:text.len encoding:NSUTF8StringEncoding]
                           : nil;
@@ -986,6 +1198,15 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (item.action == @selector(copyRowAsInsert:)) {
         return grid_rows && session.is_table_tab(session.active());
     }
+    if (item.action == @selector(setCellNull:) || item.action == @selector(setCellEmpty:) ||
+        item.action == @selector(editCell:)) {
+        return session.can_edit_cell(session.active(), session.active_grid().cursor_row(),
+                                     session.active_grid().cursor_col());
+    }
+    if (item.action == @selector(revertCell:)) {
+        return session.cell_edited(session.active(), session.active_grid().cursor_row(),
+                                   session.active_grid().cursor_col());
+    }
     if (item.action == @selector(performTextFinderAction:)) {
         return session.is_table_tab(session.active()) && item.tag == NSTextFinderActionShowFindInterface;
     }
@@ -1004,14 +1225,35 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 #pragma mark Table filter
 
 - (void)applyFilter:(NSString*)text {
-    Session& session = app().session;
-    const char* utf8 = text.UTF8String ?: "";
-    session.set_table_filter(session.active(), StrView{utf8, static_cast<uint32_t>(strlen(utf8))});
-    session.active_grid().mark_dirty();
-    [self wake];
+    const uint32_t active = app().session.active();
+    NSString* condition = [text copy];
+    [self afterDiscardingEditsOf:active verb:@"Filter" then:^{
+        Session& session = app().session;
+        const char* utf8 = condition.UTF8String ?: "";
+        session.set_table_filter(active, StrView{utf8, static_cast<uint32_t>(strlen(utf8))});
+        session.tab(active).grid.mark_dirty();
+        [self wake];
+    }];
 }
 
 - (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)selector {
+    if (control == _cellField) {
+        if (selector == @selector(insertNewline:)) {
+            [self endCellEdit:YES];
+            return YES;
+        }
+        if (selector == @selector(cancelOperation:)) {
+            [self endCellEdit:NO];
+            return YES;
+        }
+        if (selector == @selector(insertTab:) || selector == @selector(insertBacktab:)) {
+            [self endCellEdit:YES];
+            app().session.active_grid().move_cursor(0, selector == @selector(insertTab:) ? 1 : -1);
+            [self beginCellEdit];
+            return YES;
+        }
+        return NO;
+    }
     if (control != _filterField) {
         return NO;
     }
@@ -1180,6 +1422,10 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     } else if (selector == @selector(insertBacktab:)) {
         grid.move_cursor(0, -1);
     } else if (selector == @selector(insertNewline:)) {
+        if (!session.prompt_active() && session.is_table_tab(session.active())) {
+            [self beginCellEdit];
+            return;
+        }
         session.prompt_commit();
     } else if (selector == @selector(cancelOperation:)) {
         session.prompt_cancel();
