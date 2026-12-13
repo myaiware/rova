@@ -3187,6 +3187,12 @@ static void addEdit(void) {
         [gridView() doCommandBySelector:@selector(insertNewline:)];
         expect((!cellField() || cellField().hidden) && [workspaceStatus() containsString:@"no primary key"],
                [@"a table without a primary key takes no edits: " stringByAppendingString:workspaceStatus()]);
+        rova::Session& session = rova::app().session;
+        [gridView() keyDown:textKey(@"7", 26)];
+        expect(session.prompt_active() && (!cellField() || cellField().hidden),
+               @"a digit typed there opens Go to Row instead of an edit");
+        [gridView() doCommandBySelector:@selector(cancelOperation:)];
+        expect(!session.prompt_active(), @"Esc closes Go to Row");
         return YES;
     });
     add(@"open files", clickNode(tableNamed(@"files"), NO, 2, @"the files row"));
