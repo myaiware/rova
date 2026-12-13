@@ -92,6 +92,7 @@ public:
     bool refresh();
     // Any loader of any tab, so a background tab that finishes still gets its label redrawn.
     bool busy() const;
+    bool rows_loading() const;
 
     // The whole content view; each grid gets the results area of its tab.
     void set_window(const GridViewport& window);

@@ -19,7 +19,9 @@ namespace rova {
 
 namespace {
 
-constexpr uint64_t kLoadTimeoutNs = 30'000'000'000ull;
+// Longer than the 30 s connect deadline of the loaders, so a silent server still gets its image.
+constexpr uint64_t kLoadTimeoutNs = 35'000'000'000ull;
+constexpr uint64_t kObjectsTimeoutNs = 5'000'000'000ull;
 constexpr float kHudMarginPt = 8;
 
 int compare_double(const void* a, const void* b) {
@@ -84,12 +86,17 @@ bool prepare(const Options& options) {
 
     if (database) {
         uint64_t start = monotonic_ns();
-        // refresh() finishes the objects for the sidebar, which may load them a second time.
-        while (session.busy() || session.schema_loading()) {
+        while (session.rows_loading()) {
             if (monotonic_ns() - start > kLoadTimeoutNs) {
-                fprintf(stderr, "rova: database load timed out after 30 s\n");
+                fprintf(stderr, "rova: database load timed out after 35 s\n");
                 return false;
             }
+            usleep(1000);
+            session.refresh();
+        }
+        // refresh() finishes the objects for the sidebar, which may load them a second time; slow ones show as loading.
+        start = monotonic_ns();
+        while ((session.busy() || session.schema_loading()) && monotonic_ns() - start < kObjectsTimeoutNs) {
             usleep(1000);
             session.refresh();
         }

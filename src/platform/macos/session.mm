@@ -694,7 +694,11 @@ bool Session::reload() {
 }
 
 bool Session::busy() const {
-    if (source_.loading() || pg_.loading() || mysql_.loading() || catalog_.loading()) {
+    return catalog_.loading() || rows_loading();
+}
+
+bool Session::rows_loading() const {
+    if (source_.loading() || pg_.loading() || mysql_.loading()) {
         return true;
     }
     for (uint32_t i = 0; i < query_count_; i++) {
