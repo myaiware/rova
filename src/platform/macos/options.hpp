@@ -12,6 +12,7 @@ struct Options {
     const char* mysql_url = nullptr;
     const char* connection = nullptr;
     const char* sql = nullptr;
+    const char* diagram = nullptr;
     float width = 1280;
     float height = 800;
     float scale = 2;

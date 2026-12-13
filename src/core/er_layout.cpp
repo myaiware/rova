@@ -142,7 +142,12 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
         return true;
     }
     const double margin = m.box_gap;
-    Arena& a = arena_;
+    // Working arrays end with the layout; only the display list stays in arena_.
+    Arena scratch;
+    if (!scratch.reserve(kErDiagramReserve)) {
+        return false;
+    }
+    Arena& a = scratch;
 
     // Box sizes, and the width of the name column that the types follow.
     double* bw = zeroed<double>(a, entity_count);
@@ -807,8 +812,8 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
     }
 
     // Boxes and their text.
-    boxes_ = zeroed<ErBox>(a, entity_count);
-    texts_ = zeroed<ErText>(a, text_total);
+    boxes_ = zeroed<ErBox>(arena_, entity_count);
+    texts_ = zeroed<ErText>(arena_, text_total);
     if (boxes_ == nullptr || texts_ == nullptr) {
         clear();
         return false;
@@ -852,8 +857,8 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
         const uint32_t span = chain_start[r + 1] - chain_start[r];
         segment_cap += (span > 0 ? 2 * static_cast<uint64_t>(span) + 2 : 4) + 13;
     }
-    edges_ = zeroed<ErEdge>(a, relation_count);
-    segments_ = zeroed<ErSegment>(a, segment_cap);
+    edges_ = zeroed<ErEdge>(arena_, relation_count);
+    segments_ = zeroed<ErSegment>(arena_, segment_cap);
     if (edges_ == nullptr || segments_ == nullptr) {
         clear();
         return false;
@@ -956,6 +961,11 @@ bool ErDiagram::layout(const ErModel& model, const ErMetrics& m) {
     width_ += margin;
     height_ += margin;
     return true;
+}
+
+void ErDiagram::release() {
+    clear();
+    arena_.release();
 }
 
 void ErDiagram::clear() {

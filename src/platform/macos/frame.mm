@@ -43,12 +43,16 @@ bool render_grid_frame(MetalRenderer& renderer, Session& session, id<MTLTexture>
     constexpr uint32_t kSidebarQuads = 16384;
     const float scale = chrome.viewport().scale;
     const bool sidebar_shown = session.sidebar_shown() && layout.sidebar.w > 0;
+    const uint32_t results_capacity = slot.capacity - kChromeQuads - (sidebar_shown ? kSidebarQuads : 0);
     uint32_t quads = 0;
     if (session.shows_grid()) {
-        quads = grid.build(atlas, no_chrome, slot.quads,
-                           slot.capacity - kChromeQuads - (sidebar_shown ? kSidebarQuads : 0));
-        offset_quads(slot.quads, quads, std::round(layout.results.x * scale), std::round(layout.results.y * scale));
+        quads = grid.build(atlas, no_chrome, slot.quads, results_capacity);
+    } else if (session.shows_diagram()) {
+        const uint32_t active = session.active();
+        quads = session.diagram_view(active).build(atlas, session.diagram_selection(active), slot.quads,
+                                                   results_capacity);
     }
+    offset_quads(slot.quads, quads, std::round(layout.results.x * scale), std::round(layout.results.y * scale));
     if (sidebar_shown) {
         SidebarView& sidebar = session.sidebar_view();
         SidebarRow* rows = session_sidebar_rows();

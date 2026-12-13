@@ -40,6 +40,7 @@ constexpr NSInteger kTagRefreshObjects = 23;
 constexpr NSInteger kTagFilterObjects = 24;
 constexpr NSInteger kTagApplyChanges = 25;
 constexpr NSInteger kTagDiscardChanges = 26;
+constexpr NSInteger kTagShowDiagram = 27;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -135,6 +136,11 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         [self openDatabaseAtPath:_pendingPath.fileSystemRepresentation table:nullptr];
         _pendingPath = nil;
     }
+    if (options.diagram && a.session.db_kind() != DbKind::None &&
+        a.session.open_diagram(StrView{options.diagram, static_cast<uint32_t>(strlen(options.diagram))},
+                               StrView{nullptr, 0}) < 0) {
+        [self reportError:a.session.error() title:@"Could not open the diagram"];
+    }
     [self refreshTitle];
 
     [_window makeKeyAndOrderFront:nil];
@@ -224,6 +230,8 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
              self, kTagFilterObjects);
     add_item(view, @"Refresh Objects", @selector(refreshObjects:), @"r", NSEventModifierFlagCommand | NSEventModifierFlagOption,
              self, kTagRefreshObjects);
+    [view addItem:[NSMenuItem separatorItem]];
+    add_item(view, @"Show ER Diagram", @selector(showDiagram:), @"", 0, self, kTagShowDiagram);
     add_submenu(bar, @"View", view);
 
     NSMenu* window = [[NSMenu alloc] initWithTitle:@"Window"];
@@ -280,6 +288,10 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
                 item.title = @"Run Query";
                 return YES;
             }
+            if (session.is_diagram_tab(session.active())) {
+                item.title = @"Reload Diagram";
+                return YES;
+            }
             item.title = @"Reload Table";
             return session.is_table_tab(session.active()) || (has_db && session.active() == kDatabaseTab);
         case kTagStop:
@@ -306,11 +318,13 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return has_db;
         case kTagRefreshObjects:
             return has_db && !session.schema_loading();
+        case kTagShowDiagram:
+            return has_db;
         case kTagClose:
             item.title = (NSApp.keyWindow && NSApp.keyWindow != _window) || !session.is_query_tab(session.active())
                              ? @"Close Window"
-                         : session.is_table_tab(session.active()) ? @"Close Tab"
-                                                                  : @"Close Query";
+                         : !session.has_editor(session.active()) ? @"Close Tab"
+                                                                 : @"Close Query";
             return YES;
         case kTagNextTab:
         case kTagPreviousTab:
@@ -654,6 +668,16 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 
 - (void)refreshObjects:(id)sender {
     app().session.reload_schema();
+    [_view syncWorkspace];
+}
+
+// The schema of the sidebar selection, else the home schema; SQLite draws the whole file.
+- (void)showDiagram:(id)sender {
+    Session& session = app().session;
+    if (session.open_diagram_tab(session.sidebar_selection()) < 0) {
+        [self reportError:session.error() title:@"Could not open the diagram"];
+        return;
+    }
     [_view syncWorkspace];
 }
 

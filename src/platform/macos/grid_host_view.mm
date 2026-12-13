@@ -143,6 +143,11 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     NSString* _cellStart;
     bool _cellEnding;
     Arena _copyBuffer;
+    // A drag in a diagram moves it under the pointer.
+    bool _panning;
+    NSPoint _panStart;
+    double _panScrollX;
+    double _panScrollY;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -362,6 +367,11 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 - (void)runActiveQuery:(id)sender {
     Session& session = app().session;
     uint32_t active = session.active();
+    if (session.is_diagram_tab(active)) {
+        session.reload_diagram(active);
+        [self wake];
+        return;
+    }
     if (session.is_table_tab(active)) {
         [self endCellEdit:YES];
         [self afterDiscardingEditsOf:active verb:@"Reload" then:^{
@@ -952,10 +962,57 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if ([self inSidebar:[self convertPoint:event.locationInWindow fromView:nil]]) {
         session.sidebar_view().scroll_by(-dy);
         session.active_grid().mark_dirty();
+    } else if (session.shows_diagram()) {
+        session.diagram_view(session.active()).scroll_by(-dx, -dy);
+        session.active_grid().mark_dirty();
     } else {
         session.active_grid().scroll_by(-dx, -dy);
     }
     [self wake];
+}
+
+// A point of the results area in its own coordinates; NO outside it.
+- (BOOL)resultsPoint:(NSPoint)point x:(float*)x y:(float*)y {
+    WorkspaceLayout layout = app().session.layout();
+    *x = static_cast<float>(point.x - layout.results.x);
+    *y = static_cast<float>(point.y - layout.results.y);
+    return *x >= 0 && *y >= 0 && *x < layout.results.w && *y < layout.results.h;
+}
+
+// A click selects the box under it and starts a drag; a double click opens its table.
+- (void)diagramMouseDown:(NSEvent*)event at:(NSPoint)point {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    float x = 0;
+    float y = 0;
+    if (![self resultsPoint:point x:&x y:&y]) {
+        return;
+    }
+    ErView& view = session.diagram_view(active);
+    const uint32_t box = view.box_at(x, y);
+    session.select_diagram_box(active, box);
+    [self wake];
+    if (box != kNoBox && event.clickCount == 2) {
+        [self openDiagramBox:box];
+        return;
+    }
+    _panning = true;
+    _panStart = point;
+    _panScrollX = view.scroll_x();
+    _panScrollY = view.scroll_y();
+}
+
+- (void)openDiagramBox:(uint32_t)box {
+    Session& session = app().session;
+    if (!session.open_diagram_box(session.active(), box)) {
+        NSBeep();
+    }
+    [self syncWorkspace];
+}
+
+- (void)openDiagramTable:(id)sender {
+    Session& session = app().session;
+    [self openDiagramBox:session.diagram_selection(session.active())];
 }
 
 // A click in the sidebar selects, opens or toggles; returns NO outside it.
@@ -1031,6 +1088,10 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     }
     [self.window makeFirstResponder:self];
     session.set_sidebar_focused(false);
+    if (session.shows_diagram()) {
+        [self diagramMouseDown:event at:point];
+        return;
+    }
     GridView& grid = session.active_grid();
     uint64_t row;
     uint32_t col;
@@ -1065,6 +1126,15 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         [self syncWorkspace];
         return;
     }
+    if (_panning) {
+        if (session.shows_diagram()) {
+            session.diagram_view(session.active())
+                .scroll_to(_panScrollX - (point.x - _panStart.x), _panScrollY - (point.y - _panStart.y));
+            session.active_grid().mark_dirty();
+            [self wake];
+        }
+        return;
+    }
     if (!_draggingSplitter) {
         return;
     }
@@ -1075,6 +1145,30 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 - (void)mouseUp:(NSEvent*)event {
     _draggingSplitter = false;
     _draggingSidebar = false;
+    _panning = false;
+}
+
+- (NSMenu*)diagramMenuAt:(NSPoint)point {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    float x = 0;
+    float y = 0;
+    if (![self resultsPoint:point x:&x y:&y]) {
+        return nil;
+    }
+    [self.window makeFirstResponder:self];
+    session.set_sidebar_focused(false);
+    const uint32_t box = session.diagram_view(active).box_at(x, y);
+    session.select_diagram_box(active, box);
+    [self wake];
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    if (box != kNoBox) {
+        [menu addItemWithTitle:@"Open Table" action:@selector(openDiagramTable:) keyEquivalent:@""].target = self;
+        [menu addItemWithTitle:@"Copy Name" action:@selector(copy:) keyEquivalent:@""].target = self;
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+    [menu addItemWithTitle:@"Reload Diagram" action:@selector(runActiveQuery:) keyEquivalent:@""].target = self;
+    return menu;
 }
 
 - (NSMenu*)gridMenuAt:(NSPoint)point {
@@ -1115,7 +1209,7 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 - (NSMenu*)menuForEvent:(NSEvent*)event {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     if (![self inSidebar:point]) {
-        return [self gridMenuAt:point];
+        return app().session.shows_diagram() ? [self diagramMenuAt:point] : [self gridMenuAt:point];
     }
     Session& session = app().session;
     WorkspaceLayout layout = session.layout();
@@ -1135,9 +1229,8 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (node != kNoNode) {
         [menu addItemWithTitle:@"Copy Name" action:@selector(copy:) keyEquivalent:@""].target = self;
     }
-    if (menu.numberOfItems > 0) {
-        [menu addItem:[NSMenuItem separatorItem]];
-    }
+    [menu addItemWithTitle:@"Show ER Diagram" action:@selector(showDiagram:) keyEquivalent:@""];
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Refresh Objects" action:@selector(refreshObjects:) keyEquivalent:@""];
     return menu;
 }
@@ -1202,15 +1295,19 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 - (void)copy:(id)sender {
     Session& session = app().session;
     const uint32_t node = session.sidebar_selection();
-    if (!session.sidebar_focused()) {
+    const uint32_t active = session.active();
+    const bool diagram = !session.sidebar_focused() && session.shows_diagram();
+    if (!session.sidebar_focused() && !diagram) {
         [self copyFromGrid:CopyWhat::Cell];
         return;
     }
-    if (node == kNoNode) {
+    const StrView label = diagram ? session.diagram_box_name(active, session.diagram_selection(active))
+                          : node != kNoNode ? session.schema().node(node).label
+                                            : StrView{nullptr, 0};
+    if (label.ptr == nullptr) {
         NSBeep();
         return;
     }
-    const StrView label = session.schema().node(node).label;
     NSString* text = [[NSString alloc] initWithBytes:label.ptr length:label.len encoding:NSUTF8StringEncoding];
     if (text) {
         [[NSPasteboard generalPasteboard] clearContents];
@@ -1222,7 +1319,10 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     Session& session = app().session;
     const bool grid_rows = session.shows_grid() && session.active_tab().store.row_count() > 0;
     if (item.action == @selector(copy:)) {
-        return session.sidebar_focused() ? session.sidebar_selection() != kNoNode : grid_rows;
+        if (session.sidebar_focused()) {
+            return session.sidebar_selection() != kNoNode;
+        }
+        return session.shows_diagram() ? session.diagram_selection(session.active()) != kNoBox : grid_rows;
     }
     if (item.action == @selector(copyRow:)) {
         return grid_rows;
@@ -1426,8 +1526,62 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     return YES;
 }
 
+// Keys of a shown diagram: arrows and pages scroll, Tab steps through the tables, Return opens one.
+- (BOOL)diagramCommand:(SEL)selector {
+    Session& session = app().session;
+    if (!session.shows_diagram()) {
+        return NO;
+    }
+    const uint32_t active = session.active();
+    ErView& view = session.diagram_view(active);
+    const double step = kRowHeightPt * 2;
+    const double page = std::max(static_cast<double>(view.viewport().height_pt) - step, step);
+    const uint32_t boxes = view.diagram()->box_count();
+    const uint32_t selected = session.diagram_selection(active);
+    if (selector == @selector(moveUp:)) {
+        view.scroll_by(0, -step);
+    } else if (selector == @selector(moveDown:)) {
+        view.scroll_by(0, step);
+    } else if (selector == @selector(moveLeft:)) {
+        view.scroll_by(-step, 0);
+    } else if (selector == @selector(moveRight:)) {
+        view.scroll_by(step, 0);
+    } else if (selector == @selector(pageUp:) || selector == @selector(scrollPageUp:)) {
+        view.scroll_by(0, -page);
+    } else if (selector == @selector(pageDown:) || selector == @selector(scrollPageDown:)) {
+        view.scroll_by(0, page);
+    } else if (selector == @selector(moveToBeginningOfDocument:) || selector == @selector(scrollToBeginningOfDocument:)) {
+        view.scroll_to(0, 0);
+    } else if (selector == @selector(moveToEndOfDocument:) || selector == @selector(scrollToEndOfDocument:)) {
+        view.scroll_to(view.scroll_x(), view.max_scroll_y());
+    } else if (selector == @selector(insertTab:) || selector == @selector(insertBacktab:)) {
+        if (boxes == 0) {
+            return YES;
+        }
+        const bool forward = selector == @selector(insertTab:);
+        const uint32_t next = selected == kNoBox ? (forward ? 0 : boxes - 1)
+                                                 : (selected + (forward ? 1 : boxes - 1)) % boxes;
+        session.select_diagram_box(active, next);
+        view.scroll_to_box(next);
+    } else if (selector == @selector(insertNewline:)) {
+        if (selected == kNoBox) {
+            NSBeep();
+            return YES;
+        }
+        [self openDiagramBox:selected];
+        return YES;
+    } else if (selector == @selector(cancelOperation:)) {
+        session.select_diagram_box(active, kNoBox);
+    } else {
+        return NO;
+    }
+    session.active_grid().mark_dirty();
+    [self wake];
+    return YES;
+}
+
 - (void)doCommandBySelector:(SEL)selector {
-    if ([self sidebarCommand:selector]) {
+    if ([self sidebarCommand:selector] || [self diagramCommand:selector]) {
         return;
     }
     Session& session = app().session;
@@ -1485,6 +1639,9 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (session.sidebar_focused() && !session.prompt_active()) {
         session.sidebar_filter_input(StrView{utf8, static_cast<uint32_t>(strlen(utf8))});
         [self wake];
+        return;
+    }
+    if (session.is_diagram_tab(session.active())) {
         return;
     }
     for (const char* p = utf8; *p; p++) {

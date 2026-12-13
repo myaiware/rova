@@ -92,6 +92,8 @@ static void parse_arguments(int argc, char** argv, rova::Options& o) {
             o.connection = argv[++i];
         } else if (match(arg, "--sql") && value) {
             o.sql = argv[++i];
+        } else if (match(arg, "--diagram") && value) {
+            o.diagram = argv[++i];
         }
     }
 }
@@ -109,6 +111,10 @@ int main(int argc, char** argv) {
     }
     if ((options.pg_conninfo || options.mysql_url) && !options.sql) {
         fprintf(stderr, "rova: --pg and --mysql need --sql\n");
+        return 2;
+    }
+    if (options.diagram && !options.path && !options.pg_conninfo && !options.mysql_url && !options.connection) {
+        fprintf(stderr, "rova: --diagram needs a database\n");
         return 2;
     }
 

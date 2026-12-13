@@ -74,6 +74,8 @@ public:
     // fold_case falls back to an ASCII case-insensitive match, as SQLite and MySQL compare names.
     bool build(const SchemaModel& schema, TableStore* keys, StrView schema_name, bool flat, bool fold_case);
     void clear();
+    // Also returns the memory.
+    void release();
     bool empty() const { return entity_count_ == 0; }
 
     uint32_t entity_count() const { return entity_count_; }
@@ -164,6 +166,8 @@ public:
     // Referenced tables left of referencing ones; the same model always gets the same layout.
     bool layout(const ErModel& model, const ErMetrics& metrics);
     void clear();
+    // Also returns the memory.
+    void release();
 
     const ErMetrics& metrics() const { return metrics_; }
     double width() const { return width_; }

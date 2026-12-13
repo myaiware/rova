@@ -289,6 +289,11 @@ bool ErModel::build(const SchemaModel& schema, TableStore* keys, StrView schema_
     return true;
 }
 
+void ErModel::release() {
+    clear();
+    arena_.release();
+}
+
 void ErModel::clear() {
     entities_ = nullptr;
     columns_ = nullptr;

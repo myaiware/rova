@@ -56,12 +56,17 @@ ErMetrics er_metrics(float advance_pt) {
 
 void ErView::set_viewport(const GridViewport& viewport) {
     viewport_ = viewport;
-    clamp_scroll();
+    if (diagram_ != nullptr) {
+        clamp_scroll();
+    }
 }
 
+// Without a diagram the scroll position stays, so a diagram laid out again opens where the old one was.
 void ErView::set_diagram(const ErDiagram* diagram) {
     diagram_ = diagram;
-    clamp_scroll();
+    if (diagram_ != nullptr) {
+        clamp_scroll();
+    }
 }
 
 double ErView::max_scroll_x() const {
