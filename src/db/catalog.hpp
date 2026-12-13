@@ -13,6 +13,11 @@ namespace rova {
 // The catalog query of a dialect, in the row layout of core/schema_model.hpp. System schemas are left out.
 const char* catalog_sql(SqlDialect dialect);
 
+// SQLite catalog without the columns of views and virtual tables, for when a broken one fails catalog_sql().
+const char* catalog_tables_only_sql();
+// The foreign keys of a dialect, in the row layout of core/er_model.hpp. System schemas are left out.
+const char* keys_sql(SqlDialect dialect);
+
 // "a""b" for PostgreSQL and SQLite, `a``b` for MySQL. False when it does not fit in cap (NUL included).
 bool quote_identifier(SqlDialect dialect, StrView name, char* out, uint32_t cap, uint32_t* len);
 // SELECT * FROM the quoted object, qualified by the schema unless it is empty.

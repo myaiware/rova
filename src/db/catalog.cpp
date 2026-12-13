@@ -56,6 +56,40 @@ constexpr const char kSqliteTablesCatalog[] =
     "WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
     "ORDER BY m.name COLLATE NOCASE, p.cid";
 
+// conparentid and relispartition drop the copies of a key that partitions and keys into partitioned tables get.
+constexpr const char kPostgresKeys[] =
+    "SELECT n.nspname AS schema_name, c.relname AS table_name, k.conname AS key_name, u.ord AS position, "
+    "a.attname AS column_name, rn.nspname AS ref_schema, rc.relname AS ref_table, ra.attname AS ref_column "
+    "FROM pg_constraint k "
+    "JOIN pg_class c ON c.oid = k.conrelid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "JOIN pg_class rc ON rc.oid = k.confrelid "
+    "JOIN pg_namespace rn ON rn.oid = rc.relnamespace "
+    "CROSS JOIN LATERAL unnest(k.conkey, k.confkey) WITH ORDINALITY AS u(attnum, ref_attnum, ord) "
+    "JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum "
+    "JOIN pg_attribute ra ON ra.attrelid = k.confrelid AND ra.attnum = u.ref_attnum "
+    "WHERE k.contype = 'f' AND k.conparentid = 0 AND NOT c.relispartition "
+    "AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' "
+    "ORDER BY n.nspname, c.relname, k.conname, u.ord";
+
+constexpr const char kMysqlKeys[] =
+    "SELECT k.TABLE_SCHEMA AS schema_name, k.TABLE_NAME AS table_name, k.CONSTRAINT_NAME AS key_name, "
+    "k.ORDINAL_POSITION AS position, k.COLUMN_NAME AS column_name, k.REFERENCED_TABLE_SCHEMA AS ref_schema, "
+    "k.REFERENCED_TABLE_NAME AS ref_table, k.REFERENCED_COLUMN_NAME AS ref_column "
+    "FROM information_schema.KEY_COLUMN_USAGE k "
+    "WHERE k.REFERENCED_TABLE_NAME IS NOT NULL "
+    "AND k.TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') "
+    "ORDER BY CAST(k.TABLE_SCHEMA AS BINARY), CAST(k.TABLE_NAME AS BINARY), CAST(k.CONSTRAINT_NAME AS BINARY), "
+    "k.ORDINAL_POSITION";
+
+// Unlike pragma_table_info, pragma_foreign_key_list does not fail on a broken view or an unknown module.
+constexpr const char kSqliteKeys[] =
+    "SELECT 'main' AS schema_name, m.name AS table_name, f.id AS key_name, f.seq + 1 AS position, "
+    "f.\"from\" AS column_name, 'main' AS ref_schema, f.\"table\" AS ref_table, f.\"to\" AS ref_column "
+    "FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f "
+    "WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
+    "ORDER BY m.name COLLATE NOCASE, f.id, f.seq";
+
 void copy_message(char* out, size_t cap, StrView text) {
     const size_t len = text.len < cap - 1 ? text.len : cap - 1;
     if (len > 0) {
@@ -81,6 +115,22 @@ const char* catalog_sql(SqlDialect dialect) {
             break;
     }
     return kSqliteCatalog;
+}
+
+const char* catalog_tables_only_sql() {
+    return kSqliteTablesCatalog;
+}
+
+const char* keys_sql(SqlDialect dialect) {
+    switch (dialect) {
+        case SqlDialect::Postgres:
+            return kPostgresKeys;
+        case SqlDialect::Mysql:
+            return kMysqlKeys;
+        case SqlDialect::Sqlite:
+            break;
+    }
+    return kSqliteKeys;
 }
 
 bool quote_identifier(SqlDialect dialect, StrView name, char* out, uint32_t cap, uint32_t* len) {
