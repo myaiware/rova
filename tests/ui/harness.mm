@@ -1986,6 +1986,13 @@ static void pressKey(unichar key, unsigned short keyCode, SEL command) {
     }
 }
 
+// A key that types text, for a direct keyDown: call that works whether or not Rova is active.
+static NSEvent* textKey(NSString* text, unsigned short keyCode) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                           timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:mainWindow().windowNumber
+                             context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:keyCode];
+}
+
 static Step press(unichar key, unsigned short keyCode, SEL command) {
     return ^BOOL {
         pressKey(key, keyCode, command);
@@ -3048,6 +3055,24 @@ static void addEdit(void) {
         expect(typeInCell(1, 1, @"Nam", @selector(cancelOperation:)) && cellField().hidden &&
                    session.pending_edits(session.active()) == 1 && !session.cell_edited(session.active(), 1, 1),
                @"Esc closes the field and drops what was typed");
+        return YES;
+    });
+    add(@"type", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t active = session.active();
+        expect(clickCell(2, 2, 1), @"a click on a city");
+        // Digits, since an input method such as Telex passes them through unchanged.
+        [gridView() keyDown:textKey(@"4", 21)];
+        NSTextField* field = cellField();
+        NSTextView* editor = (NSTextView*)field.currentEditor;
+        expect(field && !field.hidden && editor && [field.stringValue isEqualToString:@"4"],
+               [NSString stringWithFormat:@"typing on a cell opens the field with the key (%@)", field.stringValue]);
+        [editor keyDown:textKey(@"2", 19)];
+        expect([field.stringValue isEqualToString:@"42"],
+               [NSString stringWithFormat:@"the next key goes after it (%@)", field.stringValue]);
+        [editor doCommandBySelector:@selector(cancelOperation:)];
+        expect(field.hidden && !session.cell_edited(active, 2, 2) && session.pending_edits(active) == 1,
+               @"Esc drops the typed value");
         return YES;
     });
     add(@"tab", ^BOOL {
