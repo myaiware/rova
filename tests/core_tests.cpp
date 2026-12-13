@@ -5,6 +5,7 @@
 #include "core/text.h"
 #include "db/catalog.hpp"
 #include "db/connection_url.hpp"
+#include "db/edit_sql.hpp"
 #include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
 #include "db/pg_session.hpp"
@@ -2145,6 +2146,701 @@ static void test_catalog_mysql() {
     s.close();
 }
 
+// ---- applying cell edits ----
+
+struct ResultCols {
+    const char* name;
+    CellKind kind;
+};
+
+// nullptr is SQL NULL.
+static bool fill_result(TableStore& t, const ResultCols* cols, uint32_t ncols, const char* const* cells, uint32_t nrows) {
+    if (!t.begin_materialized(ncols)) {
+        return false;
+    }
+    for (uint32_t c = 0; c < ncols; c++) {
+        t.set_column(c, sv(cols[c].name), cols[c].kind, 8);
+    }
+    t.publish_schema();
+    for (uint32_t r = 0; r < nrows; r++) {
+        CellSlice* row = t.append_row();
+        if (row == nullptr) {
+            return false;
+        }
+        for (uint32_t c = 0; c < ncols; c++) {
+            const char* text = cells[r * ncols + c];
+            if (text == nullptr) {
+                row[c] = make_cell(0, 0, CellKind::Null);
+            } else if (!put_text(t, &row[c], text, cols[c].kind)) {
+                return false;
+            }
+        }
+    }
+    t.publish_rows();
+    t.finish(LoadState::Done, StrView{"", 0});
+    return true;
+}
+
+static bool statement_is(const EditStatement& st, const char* sql, size_t n) {
+    return eq_bytes(st.sql, sql, n) && st.sql.ptr[st.sql.len] == '\0';
+}
+
+static bool param_is(const EditParam& p, const char* text, CellKind kind) {
+    return p.kind == kind && p.len == std::strlen(text) && std::memcmp(p.ptr, text, p.len) == 0 && p.ptr[p.len] == '\0';
+}
+
+// Answers run_edit_batch from a script and records the calls, so its control flow runs without a server.
+struct ScriptedEdit {
+    const detail::EditExec* answers;
+    const int64_t* counts;
+    uint32_t stop_after = UINT32_MAX;
+    uint32_t calls = 0;
+    uint32_t updates = 0;
+    char log[128] = {};
+
+    bool stop_requested() const { return updates >= stop_after; }
+    detail::EditExec next(const char* what, char* err, size_t cap) {
+        const size_t used = std::strlen(log);
+        std::snprintf(log + used, sizeof log - used, "%s ", what);
+        std::snprintf(err, cap, "%s failed\n", what);
+        return answers[calls++];
+    }
+    detail::EditExec command(const char* sql, char* err, size_t cap) { return next(sql, err, cap); }
+    detail::EditExec update(const EditStatement&, int64_t* count, char* err, size_t cap) {
+        *count = counts[updates++];
+        return next("UPDATE", err, cap);
+    }
+};
+
+static void test_run_edit_batch(const EditBatch& batch) {
+    using detail::EditExec;
+    constexpr EditExec Ok = EditExec::Ok;
+    constexpr EditExec Error = EditExec::Error;
+    constexpr EditExec Lost = EditExec::Lost;
+    const int64_t ones[] = {1, 1};
+    EditResult r;
+    {
+        const EditExec a[] = {Ok, Ok, Ok, Ok};
+        ScriptedEdit e{a, ones};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(r.committed && r.applied == 2 && r.failed == -1 && std::strcmp(e.log, "BEGIN UPDATE UPDATE COMMIT ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Ok, Ok, Ok};
+        const int64_t gone[] = {1, 0};
+        ScriptedEdit e{a, gone};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.applied == 0 && r.failed == 1 &&
+              std::strcmp(r.message, "Nothing applied, row 2 changed or is gone") == 0 &&
+              std::strcmp(e.log, "BEGIN UPDATE UPDATE ROLLBACK ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Error, Ok};
+        ScriptedEdit e{a, ones};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.failed == 0 && std::strcmp(r.message, "Nothing applied, row 1: UPDATE failed") == 0 &&
+              std::strcmp(e.log, "BEGIN UPDATE ROLLBACK ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Lost};
+        ScriptedEdit e{a, ones};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.failed == 0 && std::strcmp(e.log, "BEGIN UPDATE ") == 0);
+    }
+    {
+        const EditExec a[] = {Error};
+        ScriptedEdit e{a, ones};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.failed == -1 && std::strcmp(r.message, "Nothing applied: BEGIN failed") == 0 &&
+              std::strcmp(e.log, "BEGIN ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Ok, Ok};
+        ScriptedEdit e{a, ones};
+        e.stop_after = 1;
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.cancelled && r.failed == -1 && std::strcmp(e.log, "BEGIN UPDATE ROLLBACK ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Ok, Ok, Lost};
+        ScriptedEdit e{a, ones};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.failed == -1 && std::strncmp(r.message, "Connection lost during COMMIT", 29) == 0 &&
+              std::strcmp(e.log, "BEGIN UPDATE UPDATE COMMIT ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Ok, Ok, Error, Ok};
+        ScriptedEdit e{a, ones};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && std::strcmp(r.message, "Nothing applied: COMMIT failed") == 0 &&
+              std::strcmp(e.log, "BEGIN UPDATE UPDATE COMMIT ROLLBACK ") == 0);
+    }
+}
+
+static void test_edit_sql() {
+    const char* const q = "sch\"x y";
+    const char* const t = "t\"q x";
+    static const char* const rows[][kCatalogColumns] = {
+        {q, t, "table", "k1", "integer", "1", "2"},
+        {q, t, "table", "k2", "text", "0", "1"},
+        {q, t, "table", "na\"me", "text", "0", nullptr},
+        {q, t, "table", "bin", "blob", "0", nullptr},
+        {q, "nopk", "table", "a", "integer", "0", nullptr},
+        {q, "mv", "matview", "a", "integer", "1", "1"},
+        {q, "v", "view", "a", "integer", "0", nullptr},
+    };
+    TableStore cat;
+    CHECK(fill_catalog(cat, rows, sizeof rows / sizeof rows[0]));
+    SchemaModel model;
+    CHECK(model.build(cat, false));
+    const uint32_t table = find_node(model, t, SchemaNodeKind::Table);
+    const uint32_t nopk = find_node(model, "nopk", SchemaNodeKind::Table);
+    const uint32_t view = find_node(model, "v", SchemaNodeKind::View);
+    CHECK(table != kNoNode && nopk != kNoNode && view != kNoNode);
+
+    static const ResultCols cols[] = {
+        {"k1", CellKind::Integer}, {"k2", CellKind::Text}, {"na\"me", CellKind::Text}, {"bin", CellKind::Blob}};
+    static const char* const cells[] = {"7", "a'b", "old", "\x01\x02", "8", nullptr, "o2", nullptr};
+    TableStore result;
+    CHECK(fill_result(result, cols, 4, cells, 2));
+
+    EditTarget target;
+    CHECK(!target.assigned() && !target.bound() && !target.bind_result(result));
+    CHECK(!target.assign(SqlDialect::Postgres, model, kNoNode) && target.reason()[0] != '\0');
+    CHECK(!target.assign(SqlDialect::Postgres, model, model.node_count()));
+    CHECK(target.assign(SqlDialect::Postgres, model, table));
+    CHECK(target.assign(SqlDialect::Postgres, model, table + 1) && eq(target.object(), t) && eq(target.schema(), q));
+    CHECK(target.key_count() == 2 && eq(target.key_name(0), "k2") && eq(target.key_name(1), "k1"));
+    CHECK(target.bind_result(result) && target.bound() && target.key_column(0) == 1 && target.key_column(1) == 0);
+    CHECK(EditTarget::column_editable(result, 0) && EditTarget::column_editable(result, 2) &&
+          !EditTarget::column_editable(result, 3) && !EditTarget::column_editable(result, 4));
+
+    EditTarget refused;
+    CHECK(refused.assign(SqlDialect::Postgres, model, view) && !refused.bind_result(result) && refused.reason()[0] != '\0');
+    const uint32_t matview = find_node(model, "mv", SchemaNodeKind::MatView);
+    CHECK(matview != kNoNode && refused.assign(SqlDialect::Postgres, model, matview) && !refused.bind_result(result));
+    CHECK(std::strstr(refused.reason(), "view") != nullptr);
+    CHECK(refused.assign(SqlDialect::Postgres, model, nopk) && refused.key_count() == 0 && !refused.bind_result(result));
+    CHECK(std::strstr(refused.reason(), "primary key") != nullptr);
+    static const ResultCols lacking[] = {{"k1", CellKind::Integer}, {"na\"me", CellKind::Text}};
+    static const char* const lacking_cells[] = {"1", "a"};
+    TableStore partial;
+    CHECK(fill_result(partial, lacking, 2, lacking_cells, 1));
+    CHECK(target.bind_result(partial) == false && !target.bound() && std::strstr(target.reason(), "missing") != nullptr);
+    static const ResultCols twice[] = {{"k1", CellKind::Integer}, {"k2", CellKind::Text}, {"k1", CellKind::Integer}};
+    static const char* const twice_cells[] = {"1", "a", "1"};
+    TableStore dup;
+    CHECK(fill_result(dup, twice, 3, twice_cells, 1) && !target.bind_result(dup));
+    CHECK(target.bind_result(result));
+
+    EditSet edits;
+    CHECK(edits.set(0, 2, sv("it's \\ x"), false));
+    CHECK(edits.set(1, 2, StrView{nullptr, 0}, true));
+    CHECK(edits.set(1, 0, sv("9"), false));
+    Arena arena;
+    EditBatch batch;
+    CHECK(build_edit_batch(target, edits, result, arena, &batch) && batch.count == 2 && batch.dialect == SqlDialect::Postgres);
+    if (batch.count == 2) {
+        EditResult note;
+        detail::edit_note_error(&note, &batch, 1, "ERROR:  boom\nDETAIL:  x\n");
+        CHECK(std::strcmp(note.message, "Nothing applied, row 2: ERROR:  boom\nDETAIL:  x") == 0 && note.failed == 1);
+        detail::edit_note_error(&note, nullptr, -1, "could not connect");
+        CHECK(std::strcmp(note.message, "Nothing applied: could not connect") == 0 && note.failed == -1);
+        detail::edit_note_count(&note, batch, 0, 2);
+        CHECK(std::strcmp(note.message, "Nothing applied, row 1 matches 2 rows") == 0 && note.failed == 0);
+        // Two-byte characters cut at the end of the message keep whole characters.
+        char wide[701];
+        for (int i = 0; i < 350; ++i) {
+            wide[2 * i] = '\xC3';
+            wide[2 * i + 1] = '\xA9';
+        }
+        wide[700] = '\0';
+        detail::edit_note_error(&note, nullptr, -1, wide);
+        const size_t n = std::strlen(note.message);
+        CHECK(n > 400 && n < sizeof note.message && (n - std::strlen("Nothing applied: ")) % 2 == 0);
+        test_run_edit_batch(batch);
+    }
+    if (batch.count == 2) {
+        const char* s0 = "UPDATE \"sch\"\"x y\".\"t\"\"q x\" SET \"na\"\"me\" = $1 WHERE \"k2\" = $2 AND \"k1\" = $3";
+        const char* s1 = "UPDATE \"sch\"\"x y\".\"t\"\"q x\" SET \"k1\" = $1, \"na\"\"me\" = $2 WHERE \"k2\" IS NULL AND \"k1\" = $3";
+        CHECK(statement_is(batch.statements[0], s0, std::strlen(s0)) && batch.statements[0].row == 0);
+        CHECK(statement_is(batch.statements[1], s1, std::strlen(s1)) && batch.statements[1].row == 1);
+        const EditStatement& a = batch.statements[0];
+        CHECK(a.param_count == 3 && param_is(a.params[0], "it's \\ x", CellKind::Text) &&
+              param_is(a.params[1], "a'b", CellKind::Text) && param_is(a.params[2], "7", CellKind::Integer));
+        CHECK(a.params[0].ptr == edits.find(0, 2)->value);
+        CHECK(a.params[1].ptr != result.cell(0, 1).text.ptr);
+        const EditStatement& b = batch.statements[1];
+        CHECK(b.param_count == 3 && param_is(b.params[0], "9", CellKind::Text) && b.params[1].kind == CellKind::Null &&
+              param_is(b.params[2], "8", CellKind::Integer));
+    }
+
+    CHECK(target.assign(SqlDialect::Sqlite, model, table) && eq(target.schema(), "") && target.bind_result(result));
+    CHECK(build_edit_batch(target, edits, result, arena, &batch) && batch.count == 2 && batch.dialect == SqlDialect::Sqlite);
+    if (batch.count == 2) {
+        const char* s1 = "UPDATE \"t\"\"q x\" SET \"k1\" = ?1, \"na\"\"me\" = ?2 WHERE \"k2\" IS NULL AND \"k1\" = ?3";
+        CHECK(statement_is(batch.statements[1], s1, std::strlen(s1)));
+        CHECK(param_is(batch.statements[1].params[2], "8", CellKind::Integer));
+    }
+
+    TableStore mcat;
+    static const char* const mrows[][kCatalogColumns] = {
+        {"d b", "t`q", "table", "id", "int", "1", "1"},
+        {"d b", "t`q", "table", "co`l x", "text", "0", nullptr},
+    };
+    CHECK(fill_catalog(mcat, mrows, 2));
+    SchemaModel mmodel;
+    CHECK(mmodel.build(mcat, false));
+    static const ResultCols mcols[] = {{"id", CellKind::Integer}, {"co`l x", CellKind::Text}};
+    static const char* const mcells[] = {"5", "a", nullptr, "b"};
+    TableStore mresult;
+    CHECK(fill_result(mresult, mcols, 2, mcells, 2));
+    EditTarget mt;
+    CHECK(mt.assign(SqlDialect::Mysql, mmodel, find_node(mmodel, "t`q", SchemaNodeKind::Table)) && mt.bind_result(mresult));
+    EditSet medits;
+    CHECK(medits.set(0, 1, sv("v"), false));
+    CHECK(medits.set(1, 0, sv("6"), false));
+    CHECK(build_edit_batch(mt, medits, mresult, arena, &batch) && batch.count == 2 && batch.dialect == SqlDialect::Mysql);
+    if (batch.count == 2) {
+        static const char head[] = "UPDATE `d b`.`t``q` SET `co``l x` = ";
+        static const char mid[] = " WHERE `id` = ";
+        const size_t hl = sizeof head - 1;
+        const size_t ml = sizeof mid - 1;
+        const StrView s0 = batch.statements[0].sql;
+        CHECK(s0.len == hl + 1 + ml + 1 && std::memcmp(s0.ptr, head, hl) == 0 && s0.ptr[hl] == '\0');
+        CHECK(std::memcmp(s0.ptr + hl + 1, mid, ml) == 0 && s0.ptr[s0.len - 1] == '\0' && s0.ptr[s0.len] == '\0');
+        CHECK(batch.statements[0].param_count == 2 && param_is(batch.statements[0].params[0], "v", CellKind::Text) &&
+              param_is(batch.statements[0].params[1], "5", CellKind::Integer));
+        static const char tail[] = "UPDATE `d b`.`t``q` SET `id` = ";
+        static const char nul[] = " WHERE `id` IS NULL";
+        const StrView s1 = batch.statements[1].sql;
+        CHECK(s1.len == sizeof tail - 1 + 1 + sizeof nul - 1 && std::memcmp(s1.ptr, tail, sizeof tail - 1) == 0);
+        CHECK(std::memcmp(s1.ptr + sizeof tail, nul, sizeof nul - 1) == 0 && batch.statements[1].param_count == 1);
+    }
+
+    EditSet none;
+    CHECK(target.assign(SqlDialect::Postgres, model, table) && target.bind_result(result));
+    CHECK(!build_edit_batch(target, none, result, arena, &batch) && batch.count == 0 && batch.error[0] != '\0');
+    EditSet blob;
+    CHECK(blob.set(0, 3, sv("x"), false) && !build_edit_batch(target, blob, result, arena, &batch));
+    EditSet far;
+    CHECK(far.set(2, 0, sv("x"), false) && !build_edit_batch(target, far, result, arena, &batch));
+    CHECK(far.remove(2, 0) && far.set(0, 9, sv("x"), false) && !build_edit_batch(target, far, result, arena, &batch));
+    EditTarget unbound;
+    CHECK(!build_edit_batch(unbound, edits, result, arena, &batch));
+    CHECK(refused.assign(SqlDialect::Postgres, model, view) && !build_edit_batch(refused, edits, result, arena, &batch));
+
+    model.clear();
+    cat.release();
+    CHECK(target.bind_result(result) && eq(target.object(), t) && eq(target.key_name(0), "k2"));
+
+    char longname[300];
+    std::memset(longname, 'n', sizeof longname - 1);
+    longname[sizeof longname - 1] = '\0';
+    const char* const lrows[][kCatalogColumns] = {{"s", longname, "table", "id", "int", "1", "1"}};
+    TableStore lcat;
+    SchemaModel lmodel;
+    CHECK(fill_catalog(lcat, lrows, 1) && lmodel.build(lcat, false));
+    CHECK(!target.assign(SqlDialect::Postgres, lmodel, find_node(lmodel, longname, SchemaNodeKind::Table)));
+    lmodel.clear();
+    arena.release();
+}
+
+template <class Session>
+static bool apply_wait(Session& s, const EditBatch& batch, int max_ms = 30000) {
+    if (!s.apply_async(&batch)) {
+        return false;
+    }
+    for (int i = 0; i < max_ms && s.running(); i++) {
+        usleep(1000);
+    }
+    return !s.running();
+}
+
+static uint32_t col_of(const TableStore& st, const char* name) {
+    for (uint32_t c = 0; c < st.column_count(); c++) {
+        if (eq(st.column(c).name, name)) {
+            return c;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static bool text_is(TableStore& st, uint64_t row, uint32_t col, const char* want) {
+    const Cell c = st.cell(row, col);
+    return c.kind != CellKind::Null && eq(c.text, want);
+}
+
+static bool null_at(TableStore& st, uint64_t row, uint32_t col) { return st.cell(row, col).kind == CellKind::Null; }
+
+struct EditLive {
+    SqlDialect dialect;
+    // Quoted and qualified; columns id (key), name, note, n.
+    const char* table;
+    // Rows: (1, one, NULL, 10), (2, two, '', 20), (3, three, x, 30).
+    bool mysql;
+    bool pg;
+    // A statement that runs for a while, or null.
+    const char* sleep_sql;
+};
+
+template <class Session>
+static void edit_flow(Session& s, Session& other, EditTarget& target, const EditLive& live) {
+    char sql[512];
+    TableStore shown;
+    TableStore check;
+    auto load = [&] {
+        std::snprintf(sql, sizeof sql, "SELECT * FROM %s ORDER BY id", live.table);
+        CHECK(session_run(s, sql, &shown) && shown.load_state() == LoadState::Done);
+        CHECK(target.bind_result(shown));
+    };
+    auto fresh = [&] {
+        std::snprintf(sql, sizeof sql, "SELECT id, name, note, n FROM %s ORDER BY id", live.table);
+        CHECK(session_run(other, sql, &check) && check.load_state() == LoadState::Done);
+    };
+    Arena arena;
+    EditSet edits;
+    EditBatch batch;
+
+    load();
+    const uint32_t name = col_of(shown, "name");
+    const uint32_t note = col_of(shown, "note");
+    const uint32_t id = col_of(shown, "id");
+    const uint32_t n = col_of(shown, "n");
+    CHECK(name != UINT32_MAX && note != UINT32_MAX && id != UINT32_MAX && n != UINT32_MAX && shown.row_count() == 3);
+    CHECK(target.key_count() == 1 && target.key_column(0) == id);
+
+    const char* tricky = "O'Brien \\ \"q\" \\' x";
+    CHECK(edits.set(0, name, sv(tricky), false) && edits.set(0, note, sv(""), false) &&
+          edits.set(1, note, StrView{nullptr, 0}, true));
+    CHECK(build_edit_batch(target, edits, shown, arena, &batch) && batch.count == 2);
+    CHECK(apply_wait(s, batch));
+    CHECK(s.edit_result().committed && s.edit_result().failed == -1 && s.edit_result().applied == 2 &&
+          !s.edit_result().cancelled);
+    CHECK(s.summary().tx == TxState::Idle && !s.summary().connection_lost);
+    fresh();
+    CHECK(text_is(check, 0, 1, tricky) && text_is(check, 0, 2, "") && null_at(check, 1, 2));
+    CHECK(text_is(check, 1, 1, "two") && text_is(check, 2, 1, "three") && text_is(check, 2, 2, "x"));
+
+    if (live.mysql) {
+        // The escaping follows the sql_mode the last OK packet reported.
+        CHECK(session_run(s, "SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')", &shown));
+        CHECK(session_run(s, "SELECT @@sql_mode LIKE '%NO_BACKSLASH_ESCAPES%'", &shown) && text_is(shown, 0, 0, "1"));
+        load();
+        edits.clear(false);
+        const char* nb = "a\\b\\'c\\\\d'e";
+        CHECK(edits.set(1, name, sv(nb), false) && build_edit_batch(target, edits, shown, arena, &batch));
+        CHECK(apply_wait(s, batch) && s.edit_result().committed);
+        fresh();
+        CHECK(text_is(check, 1, 1, nb));
+        CHECK(session_run(s, "SET SESSION sql_mode = REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')", &shown));
+        load();
+        edits.clear(false);
+        CHECK(edits.set(1, name, sv("two"), false) && build_edit_batch(target, edits, shown, arena, &batch));
+        CHECK(apply_wait(s, batch) && s.edit_result().committed);
+    }
+
+    load();
+    edits.clear(false);
+    CHECK(edits.set(2, n, sv("30"), false) && build_edit_batch(target, edits, shown, arena, &batch));
+    CHECK(apply_wait(s, batch) && s.edit_result().committed && s.edit_result().applied == 1);
+    edits.clear(false);
+    CHECK(edits.set(2, id, sv("30"), false) && edits.set(2, name, sv("thirty"), false));
+    CHECK(build_edit_batch(target, edits, shown, arena, &batch) && batch.count == 1);
+    CHECK(apply_wait(s, batch) && s.edit_result().committed && s.edit_result().applied == 1);
+    fresh();
+    CHECK(check.row_count() == 3 && text_is(check, 2, 0, "30") && text_is(check, 2, 1, "thirty"));
+
+    load();
+    edits.clear(false);
+    CHECK(edits.set(0, name, sv("changed"), false) && edits.set(1, name, sv("lost"), false));
+    CHECK(build_edit_batch(target, edits, shown, arena, &batch) && batch.count == 2);
+    std::snprintf(sql, sizeof sql, "DELETE FROM %s WHERE id = 2", live.table);
+    CHECK(session_run(other, sql, &check) && check.load_state() == LoadState::Done);
+    CHECK(apply_wait(s, batch));
+    const EditResult& gone = s.edit_result();
+    CHECK(!gone.committed && gone.failed == 1 && gone.applied == 0 && !gone.cancelled);
+    CHECK(std::strcmp(gone.message, "Nothing applied, row 2 changed or is gone") == 0);
+    CHECK(s.summary().tx == TxState::Idle);
+    fresh();
+    CHECK(check.row_count() == 2 && !text_is(check, 0, 1, "changed") && text_is(check, 0, 1, tricky));
+
+    std::snprintf(sql, sizeof sql, "INSERT INTO %s (id, name, note, n) VALUES (2, 'two', NULL, 20)", live.table);
+    CHECK(session_run(other, sql, &check) && check.load_state() == LoadState::Done);
+    load();
+    edits.clear(false);
+    CHECK(edits.set(0, name, sv("first"), false) && edits.set(1, id, sv("1"), false));
+    CHECK(build_edit_batch(target, edits, shown, arena, &batch) && batch.count == 2);
+    CHECK(apply_wait(s, batch));
+    const EditResult& dup = s.edit_result();
+    CHECK(!dup.committed && dup.failed == 1 && dup.applied == 0 && !dup.cancelled);
+    CHECK(std::strncmp(dup.message, "Nothing applied, row 2: ", 24) == 0 &&
+          (std::strstr(dup.message, "uplicate") != nullptr || std::strstr(dup.message, "UNIQUE") != nullptr));
+    CHECK(s.summary().tx == TxState::Idle);
+    fresh();
+    CHECK(check.row_count() == 3 && text_is(check, 0, 1, tricky) && text_is(check, 1, 0, "2"));
+    std::printf("edit: duplicate key: %s\n", dup.message);
+
+    if (live.pg) {
+        load();
+        edits.clear(false);
+        CHECK(edits.set(0, name, sv("first"), false) && edits.set(1, n, sv(""), false));
+        CHECK(build_edit_batch(target, edits, shown, arena, &batch));
+        CHECK(apply_wait(s, batch));
+        CHECK(!s.edit_result().committed && s.edit_result().failed == 1 &&
+              std::strstr(s.edit_result().message, "integer") != nullptr);
+        fresh();
+        CHECK(text_is(check, 0, 1, tricky) && text_is(check, 1, 3, "20"));
+        std::printf("edit: empty text into an integer: %s\n", s.edit_result().message);
+    }
+
+    load();
+    edits.clear(false);
+    CHECK(edits.set(0, name, sv("t"), false) && build_edit_batch(target, edits, shown, arena, &batch));
+    CHECK(session_run(s, "BEGIN", &check) && s.summary().tx == TxState::Open);
+    CHECK(!s.apply_async(&batch) && s.error().len > 0);
+    CHECK(session_run(s, "ROLLBACK", &check) && s.summary().tx == TxState::Idle);
+    if (live.sleep_sql != nullptr) {
+        CHECK(s.run_async(sv(live.sleep_sql), &check));
+        CHECK(!s.apply_async(&batch) && s.error().len > 0);
+        s.cancel();
+        for (int i = 0; i < 10000 && s.running(); i++) {
+            usleep(1000);
+        }
+        CHECK(!s.running());
+    }
+    CHECK(!s.apply_async(nullptr));
+
+    load();
+    edits.clear(false);
+    CHECK(edits.set(0, name, sv("blocked"), false) && build_edit_batch(target, edits, shown, arena, &batch));
+    CHECK(session_run(other, "BEGIN", &check));
+    std::snprintf(sql, sizeof sql, "UPDATE %s SET name = name WHERE id = 1", live.table);
+    CHECK(session_run(other, sql, &check));
+    CHECK(s.apply_async(&batch));
+    usleep(400000);
+    CHECK(s.running());
+    const auto t0 = std::chrono::steady_clock::now();
+    s.cancel();
+    for (int i = 0; i < 5000 && s.running(); i++) {
+        usleep(1000);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(!s.running() && ms < 3000);
+    CHECK(s.edit_result().cancelled && !s.edit_result().committed && s.edit_result().applied == 0);
+    CHECK(s.summary().tx == TxState::Idle);
+    CHECK(session_run(other, "ROLLBACK", &check));
+    std::printf("edit: cancel of a blocked update took %.1f ms\n", ms);
+    fresh();
+    CHECK(text_is(check, 0, 1, tricky));
+    CHECK(apply_wait(s, batch) && s.edit_result().committed);
+    fresh();
+    CHECK(text_is(check, 0, 1, "blocked"));
+
+    shown.release();
+    check.release();
+    arena.release();
+}
+
+// Kills the session's own connection from another one; the next apply reconnects.
+template <class Session>
+static void edit_lost(Session& s, Session& other, EditTarget& target, const EditLive& live, const char* id_sql,
+                      const char* kill_format) {
+    char sql[512];
+    TableStore shown;
+    TableStore scratch;
+    Arena arena;
+    EditSet edits;
+    EditBatch batch;
+    std::snprintf(sql, sizeof sql, "SELECT * FROM %s ORDER BY id", live.table);
+    CHECK(session_run(s, sql, &shown) && target.bind_result(shown));
+    CHECK(edits.set(0, col_of(shown, "name"), sv("after kill"), false) && build_edit_batch(target, edits, shown, arena, &batch));
+    CHECK(session_run(s, id_sql, &scratch) && scratch.row_count() == 1);
+    std::snprintf(sql, sizeof sql, kill_format, static_cast<int>(scratch.cell(0, 0).text.len),
+                  scratch.cell(0, 0).text.ptr);
+    CHECK(session_run(other, sql, &scratch));
+    usleep(300000);
+    CHECK(apply_wait(s, batch));
+    CHECK(!s.edit_result().committed && s.edit_result().failed == -1 && s.edit_result().message[0] != '\0');
+    CHECK(s.summary().connection_lost);
+    std::printf("edit: connection killed: %s\n", s.edit_result().message);
+    CHECK(apply_wait(s, batch) && s.edit_result().committed && !s.summary().connection_lost);
+    shown.release();
+    scratch.release();
+    arena.release();
+}
+
+static void test_edit_sqlite() {
+    const char* tmp = std::getenv("TMPDIR");
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/rova_edit_test_%d.db", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp",
+                  static_cast<int>(getpid()));
+    unlink(path);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE \"rova edit\" (id INTEGER PRIMARY KEY, name TEXT, note TEXT, n INTEGER); "
+                "INSERT INTO \"rova edit\" VALUES (1, 'one', NULL, 10), (2, 'two', '', 20), (3, 'three', 'x', 30)");
+    sqlite3_close(db);
+
+    CatalogLoader loader;
+    SchemaModel model;
+    CHECK(load_catalog(loader, [&] { return loader.load_sqlite(path); }, model, true));
+    EditTarget target;
+    CHECK(target.assign(SqlDialect::Sqlite, model, find_node(model, "rova edit", SchemaNodeKind::Table)));
+    model.clear();
+    loader.close();
+
+    SqliteSession s;
+    SqliteSession other;
+    CHECK(s.open(path) && other.open(path));
+    EditLive live = {SqlDialect::Sqlite, "\"rova edit\"", false, false, nullptr};
+    edit_flow(s, other, target, live);
+
+    // The progress handler stops an UPDATE whose trigger runs for minutes; SQLite rolls the transaction back itself.
+    TableStore slow;
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE sink (c); CREATE TABLE big (x); "
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000) "
+                "INSERT INTO big SELECT x FROM c; "
+                "CREATE TRIGGER slow AFTER UPDATE ON \"rova edit\" BEGIN "
+                "INSERT INTO sink SELECT count(*) FROM big a, big b, big c; END");
+    sqlite3_close(db);
+    CHECK(session_run(s, "SELECT * FROM \"rova edit\" ORDER BY id", &slow) && target.bind_result(slow));
+    {
+        EditSet edits;
+        Arena arena;
+        EditBatch batch;
+        CHECK(edits.set(0, col_of(slow, "name"), sv("slow"), false) && build_edit_batch(target, edits, slow, arena, &batch));
+        CHECK(s.apply_async(&batch));
+        usleep(300000);
+        CHECK(s.running());
+        const auto t0 = std::chrono::steady_clock::now();
+        s.cancel();
+        for (int i = 0; i < 5000 && s.running(); i++) {
+            usleep(1000);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!s.running() && ms < 3000);
+        CHECK(s.edit_result().cancelled && !s.edit_result().committed && s.edit_result().applied == 0);
+        CHECK(s.summary().tx == TxState::Idle);
+        std::printf("edit: cancel of a running sqlite update took %.1f ms\n", ms);
+        CHECK(session_run(other, "SELECT name FROM \"rova edit\" WHERE id = 1", &slow) && !text_is(slow, 0, 0, "slow"));
+        CHECK(session_run(other, "DROP TRIGGER slow", &slow));
+        CHECK(apply_wait(s, batch) && s.edit_result().committed);
+        arena.release();
+    }
+    slow.release();
+
+    TableStore store;
+    CHECK(session_run(s, "CREATE TABLE kinds (a, b, v TEXT, PRIMARY KEY (a, b))", &store));
+    CHECK(session_run(s, "INSERT INTO kinds VALUES (1.5, x'00ff', 'p'), (2, NULL, 'q'), ('t', 3, 'r')", &store));
+    CHECK(session_run(s, "SELECT * FROM kinds ORDER BY v", &store) && store.row_count() == 3);
+    TableStore kcat;
+    static const char* const krows[][kCatalogColumns] = {
+        {nullptr, "kinds", "table", "a", "", "0", "1"}, {nullptr, "kinds", "table", "b", "", "0", "2"},
+        {nullptr, "kinds", "table", "v", "TEXT", "0", nullptr}};
+    CHECK(fill_catalog(kcat, krows, 3));
+    SchemaModel kmodel;
+    CHECK(kmodel.build(kcat, true));
+    EditTarget kt;
+    CHECK(kt.assign(SqlDialect::Sqlite, kmodel, find_node(kmodel, "kinds", SchemaNodeKind::Table)) && kt.bind_result(store));
+    EditSet edits;
+    Arena arena;
+    EditBatch batch;
+    for (uint64_t r = 0; r < 3; r++) {
+        CHECK(edits.set(r, 2, sv("done"), false));
+    }
+    CHECK(build_edit_batch(kt, edits, store, arena, &batch) && batch.count == 3);
+    CHECK(apply_wait(s, batch) && s.edit_result().committed && s.edit_result().applied == 3);
+    CHECK(session_run(s, "SELECT count(*) FROM kinds WHERE v = 'done'", &store) && text_is(store, 0, 0, "3"));
+    arena.release();
+    kmodel.clear();
+    store.release();
+    s.close();
+    other.close();
+    unlink(path);
+}
+
+static void test_edit_pg() {
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (!PgSession::available() || conninfo == nullptr || *conninfo == '\0') {
+        std::printf("pg edit: skipped\n");
+        return;
+    }
+    char table[64];
+    std::snprintf(table, sizeof table, "rova_edit_%d", static_cast<int>(getpid()));
+    char sql[512];
+    PgSession s;
+    PgSession other;
+    TableStore store;
+    CHECK(s.open(conninfo) && other.open(conninfo));
+    std::snprintf(sql, sizeof sql, "DROP TABLE IF EXISTS %s", table);
+    CHECK(session_run(other, sql, &store));
+    std::snprintf(sql, sizeof sql,
+                  "CREATE TABLE %s (id int PRIMARY KEY, name text, note text, n int); "
+                  "INSERT INTO %s VALUES (1, 'one', NULL, 10), (2, 'two', '', 20), (3, 'three', 'x', 30)",
+                  table, table);
+    CHECK(session_run(other, sql, &store) && store.load_state() == LoadState::Done);
+
+    CatalogLoader loader;
+    SchemaModel model;
+    CHECK(load_catalog(loader, [&] { return loader.load_postgres(conninfo); }, model, false));
+    EditTarget target;
+    CHECK(target.assign(SqlDialect::Postgres, model, find_node(model, table, SchemaNodeKind::Table)));
+    model.clear();
+    loader.close();
+    char quoted[96];
+    std::snprintf(quoted, sizeof quoted, "public.%s", table);
+    EditLive live = {SqlDialect::Postgres, quoted, false, true, "SELECT pg_sleep(30)"};
+    edit_flow(s, other, target, live);
+    edit_lost(s, other, target, live, "SELECT pg_backend_pid()", "SELECT pg_terminate_backend(%.*s)");
+
+    std::snprintf(sql, sizeof sql, "DROP TABLE %s", table);
+    CHECK(session_run(other, sql, &store) && store.load_state() == LoadState::Done);
+    store.release();
+    s.close();
+    other.close();
+}
+
+static void test_edit_mysql() {
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!MysqlSession::available() || url == nullptr || *url == '\0') {
+        std::printf("mysql edit: skipped\n");
+        return;
+    }
+    char table[64];
+    std::snprintf(table, sizeof table, "rova_edit_%d", static_cast<int>(getpid()));
+    char sql[512];
+    MysqlSession s;
+    MysqlSession other;
+    TableStore store;
+    CHECK(s.open(url) && other.open(url));
+    std::snprintf(sql, sizeof sql, "DROP TABLE IF EXISTS %s", table);
+    CHECK(session_run(other, sql, &store));
+    std::snprintf(sql, sizeof sql,
+                  "CREATE TABLE %s (id int PRIMARY KEY, name text, note text, n int); "
+                  "INSERT INTO %s VALUES (1, 'one', NULL, 10), (2, 'two', '', 20), (3, 'three', 'x', 30)",
+                  table, table);
+    CHECK(session_run(other, sql, &store) && store.load_state() == LoadState::Done);
+
+    CatalogLoader loader;
+    SchemaModel model;
+    CHECK(load_catalog(loader, [&] { return loader.load_mysql(url); }, model, false));
+    EditTarget target;
+    CHECK(target.assign(SqlDialect::Mysql, model, find_node(model, table, SchemaNodeKind::Table)));
+    model.clear();
+    loader.close();
+    EditLive live = {SqlDialect::Mysql, table, true, false, "SELECT SLEEP(30)"};
+    edit_flow(s, other, target, live);
+    edit_lost(s, other, target, live, "SELECT CONNECTION_ID()", "KILL %.*s");
+
+    std::snprintf(sql, sizeof sql, "DROP TABLE %s", table);
+    CHECK(session_run(other, sql, &store) && store.load_state() == LoadState::Done);
+    store.release();
+    s.close();
+    other.close();
+}
+
 int main() {
     // A connection that falls back to the client's default socket must never reach a developer's own server.
     setenv("MYSQL_UNIX_PORT", "/nonexistent/rova-core-tests.sock", 1);
@@ -2171,6 +2867,10 @@ int main() {
     test_catalog_mysql();
     test_row_format();
     test_edit_set();
+    test_edit_sql();
+    test_edit_sqlite();
+    test_edit_pg();
+    test_edit_mysql();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -10,6 +10,9 @@
 namespace rova {
 
 using detail::copy_cstr;
+using detail::EditExec;
+using detail::edit_note_error;
+using detail::run_edit_batch;
 using detail::cstr_view;
 
 namespace {
@@ -451,6 +454,11 @@ bool SqliteSession::run_async(StrView sql, TableStore* dst) {
     sql_len_ = sql.len;
     dst->reset();
     target_ = dst;
+    applying_ = false;
+    return start_worker();
+}
+
+bool SqliteSession::start_worker() {
     cancel_.store(false, std::memory_order_release);
     busy_.store(true, std::memory_order_release);
     pthread_attr_t attr;
@@ -467,9 +475,164 @@ bool SqliteSession::run_async(StrView sql, TableStore* dst) {
     return true;
 }
 
+bool SqliteSession::apply_async(const EditBatch* batch) {
+    error_[0] = '\0';
+    if (running()) {
+        copy_cstr(error_, sizeof error_, "A query is running");
+        return false;
+    }
+    if (!is_open()) {
+        copy_cstr(error_, sizeof error_, "No database is open");
+        return false;
+    }
+    if (batch == nullptr || batch->count == 0 || batch->dialect != SqlDialect::Sqlite) {
+        copy_cstr(error_, sizeof error_, "Invalid edit batch");
+        return false;
+    }
+    if (summary_.tx == TxState::Open || summary_.tx == TxState::Failed) {
+        copy_cstr(error_, sizeof error_, "A transaction is open");
+        return false;
+    }
+    join_worker();
+    edit_result_ = EditResult{};
+    batch_ = batch;
+    applying_ = true;
+    return start_worker();
+}
+
 void* SqliteSession::worker_main(void* self) {
-    static_cast<SqliteSession*>(self)->run_worker();
+    SqliteSession* s = static_cast<SqliteSession*>(self);
+    if (s->applying_) {
+        s->run_apply();
+    } else {
+        s->run_worker();
+    }
     return nullptr;
+}
+
+bool SqliteSession::open_db(char* err, size_t cap) {
+    if (db_ != nullptr) {
+        return true;
+    }
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(path_, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+        copy_cstr(err, cap, db != nullptr ? sqlite3_errmsg(db) : "Out of memory");
+        sqlite3_close(db);
+        return false;
+    }
+    sqlite3_busy_handler(db, busy_wait, &cancel_);
+    sqlite3_progress_handler(db, kProgressOps, progress_check, &cancel_);
+    db_ = db;
+    return true;
+}
+
+namespace {
+
+struct SqliteEdit {
+    sqlite3* db;
+    const std::atomic<bool>* cancel;
+
+    bool stop_requested() const { return cancel->load(std::memory_order_acquire); }
+
+    EditExec command(const char* sql, char* err, size_t cap) {
+        const bool begin = sql[0] == 'B';
+        if (!begin && sqlite3_get_autocommit(db)) {
+            return EditExec::Ok;
+        }
+        if (!begin) {
+            sqlite3_progress_handler(db, 0, nullptr, nullptr);
+            sqlite3_busy_timeout(db, 5000);
+        }
+        const int rc = sqlite3_exec(db, begin ? "BEGIN IMMEDIATE" : sql, nullptr, nullptr, nullptr);
+        if (rc != SQLITE_OK) {
+            copy_cstr(err, cap, sqlite3_errmsg(db));
+        }
+        if (!begin) {
+            sqlite3_busy_handler(db, busy_wait, const_cast<std::atomic<bool>*>(cancel));
+            sqlite3_progress_handler(db, kProgressOps, progress_check, const_cast<std::atomic<bool>*>(cancel));
+        }
+        if (rc == SQLITE_OK) {
+            return EditExec::Ok;
+        }
+        return begin && stop_requested() ? EditExec::Cancelled : EditExec::Error;
+    }
+
+    EditExec update(const EditStatement& st, int64_t* count, char* err, size_t cap) {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, st.sql.ptr, static_cast<int>(st.sql.len), &stmt, nullptr) != SQLITE_OK) {
+            copy_cstr(err, cap, sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return EditExec::Error;
+        }
+        for (uint32_t i = 0; i < st.param_count; ++i) {
+            const EditParam& p = st.params[i];
+            const int at = static_cast<int>(i + 1);
+            bool bound = false;
+            switch (p.kind) {
+                case CellKind::Null:
+                    sqlite3_bind_null(stmt, at);
+                    bound = true;
+                    break;
+                case CellKind::Integer: {
+                    int64_t v = 0;
+                    const auto r = std::from_chars(p.ptr, p.ptr + p.len, v);
+                    if (r.ec == std::errc() && r.ptr == p.ptr + p.len) {
+                        sqlite3_bind_int64(stmt, at, v);
+                        bound = true;
+                    }
+                    break;
+                }
+                case CellKind::Real: {
+                    // Floating point from_chars needs macOS 26.
+                    char* end = nullptr;
+                    const double v = strtod(p.ptr, &end);
+                    if (p.len > 0 && end == p.ptr + p.len) {
+                        sqlite3_bind_double(stmt, at, v);
+                        bound = true;
+                    }
+                    break;
+                }
+                case CellKind::Blob:
+                    sqlite3_bind_blob64(stmt, at, p.ptr, p.len, SQLITE_STATIC);
+                    bound = true;
+                    break;
+                default:
+                    break;
+            }
+            if (!bound) {
+                sqlite3_bind_text64(stmt, at, p.ptr, p.len, SQLITE_STATIC, SQLITE_UTF8);
+            }
+        }
+        const int rc = sqlite3_step(stmt);
+        EditExec result = EditExec::Ok;
+        if (rc == SQLITE_DONE) {
+            *count = sqlite3_changes64(db);
+        } else if (rc == SQLITE_INTERRUPT || stop_requested()) {
+            result = EditExec::Cancelled;
+        } else {
+            copy_cstr(err, cap, sqlite3_errmsg(db));
+            result = EditExec::Error;
+        }
+        sqlite3_finalize(stmt);
+        return result;
+    }
+};
+
+}  // namespace
+
+void SqliteSession::run_apply() {
+    RunSummary summary;
+    char err[512];
+    if (!open_db(err, sizeof err)) {
+        edit_note_error(&edit_result_, nullptr, -1, err);
+    } else {
+        SqliteEdit engine = {db_, &cancel_};
+        run_edit_batch(*batch_, engine, &edit_result_);
+        summary.tx = sqlite3_get_autocommit(db_) ? TxState::Idle : TxState::Open;
+    }
+    copy_cstr(summary.tag, sizeof summary.tag, edit_result_.committed ? "COMMIT" : "ROLLBACK");
+    summary_ = summary;
+    busy_.store(false, std::memory_order_release);
 }
 
 void SqliteSession::run_worker() {
@@ -479,19 +642,11 @@ void SqliteSession::run_worker() {
     char errbuf[512];
     const char* msg = "";
     LoadState state = LoadState::Failed;
-    if (db_ == nullptr) {
-        sqlite3* db = nullptr;
-        if (sqlite3_open_v2(path_, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
-            copy_cstr(errbuf, sizeof errbuf, db != nullptr ? sqlite3_errmsg(db) : "Out of memory");
-            sqlite3_close(db);
-            summary_ = summary;
-            store->finish(LoadState::Failed, cstr_view(errbuf));
-            busy_.store(false, std::memory_order_release);
-            return;
-        }
-        sqlite3_busy_handler(db, busy_wait, &cancel_);
-        sqlite3_progress_handler(db, kProgressOps, progress_check, &cancel_);
-        db_ = db;
+    if (!open_db(errbuf, sizeof errbuf)) {
+        summary_ = summary;
+        store->finish(LoadState::Failed, cstr_view(errbuf));
+        busy_.store(false, std::memory_order_release);
+        return;
     }
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql_, static_cast<int>(sql_len_), &stmt, nullptr) != SQLITE_OK || stmt == nullptr) {
