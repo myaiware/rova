@@ -24,6 +24,8 @@ inline constexpr uint32_t kFirstQueryTab = 2;
 inline constexpr uint32_t kMaxQueryTabs = 32;
 inline constexpr uint32_t kTabCount = kFirstQueryTab + kMaxQueryTabs;
 inline constexpr float kDefaultEditorHeightPt = 220.0f;
+// The strip above the grid of a table tab, which holds its filter field.
+inline constexpr float kTableBarHeightPt = 30.0f;
 inline constexpr uint32_t kMaxSidebarBuildRows = 1024;
 static_assert(kTabCount <= kMaxWorkspaceTabs);
 
@@ -53,6 +55,20 @@ public:
 
     // A query tab with its own connection, kept until the tab closes; returns its index, or -1 with error() set.
     int32_t open_query_tab();
+    // A table or view of schema() in a tab of its own without the editor, which runs SELECT * on its own
+    // connection; selects the tab that already shows it on this connection. Its index, or -1 with error() set.
+    int32_t open_table_tab(uint32_t node);
+    bool is_table_tab(uint32_t index) const { return is_query_tab(index) && query(index).table; }
+    bool has_editor(uint32_t index) const { return is_query_tab(index) && !query(index).table; }
+    // Runs the query of a table tab again; a run in flight is stopped first and the new one starts once it ended.
+    bool reload_table(uint32_t index);
+    // The WHERE condition of a table tab, empty for every row.
+    bool set_table_filter(uint32_t index, StrView condition);
+    StrView table_filter(uint32_t index) const;
+    // The schema and name of the object a table tab shows.
+    bool table_of(uint32_t index, StrView* schema, StrView* object) const;
+    // Sorts a table tab by a column of its result: ascending, then descending, then in the table's own order.
+    bool sort_table(uint32_t index, uint32_t col);
     // Refused while the tab runs; a query never cancels the one before it.
     bool run_query(uint32_t index, StrView sql);
     // Asks the server to stop and returns at once.
@@ -146,7 +162,7 @@ public:
     void sidebar_right();
     // Opens the selected table or view, or toggles a schema or group.
     bool sidebar_activate();
-    // Shows a table or view of schema() in the database tab.
+    // Opens a table or view of schema() in its table tab.
     bool open_object(uint32_t node);
     void sidebar_filter_input(StrView text);
     void sidebar_filter_backspace();
@@ -181,6 +197,14 @@ private:
         char url[kServerUrlCap] = {};
         char label[128] = {};
         char note[160] = {};
+        // A table tab builds its query from these.
+        bool table = false;
+        bool rerun = false;
+        bool sort_desc = false;
+        char schema[256] = {};
+        char object[256] = {};
+        char sort_column[256] = {};
+        char filter[2048] = {};
     };
 
     bool load_current();
@@ -189,11 +213,14 @@ private:
     void finish_catalog();
     void open_home_schema();
     void select_shown_table();
+    bool select_kept_object();
     void sidebar_select(uint32_t node);
     void sync_sidebar();
     void apply_viewports();
     void set_error(StrView message);
     bool open_server(DbKind kind, const char* url, const char* sql);
+    bool run_table(uint32_t index);
+    bool same_connection(const QueryTab& q) const;
     uint32_t visible_tabs(uint32_t* out) const;
     QueryTab& query(uint32_t index) { return queries_[index - kFirstQueryTab]; }
     const QueryTab& query(uint32_t index) const { return queries_[index - kFirstQueryTab]; }
@@ -248,8 +275,9 @@ private:
     char filter_[kMaxSchemaFilter] = {};
     uint32_t filter_len_ = 0;
     char sidebar_message_[256] = {};
-    // The table or view the database tab shows, when the sidebar opened it.
-    char db_object_[128] = {};
+    // The object selected when Refresh Objects started, selected again once the objects are back.
+    char kept_schema_[256] = {};
+    char kept_object_[256] = {};
     char sidebar_counts_[kMaxSidebarBuildRows][12] = {};
 };
 

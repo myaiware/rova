@@ -271,12 +271,12 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         case kTagPrevious:
             return session.db_kind() == DbKind::Sqlite && session.table_count() > 1 && session.active() == kDatabaseTab;
         case kTagRun:
-            if (session.is_query_tab(session.active())) {
+            if (session.has_editor(session.active())) {
                 item.title = @"Run Query";
                 return YES;
             }
             item.title = @"Reload Table";
-            return has_db && session.active() == kDatabaseTab;
+            return session.is_table_tab(session.active()) || (has_db && session.active() == kDatabaseTab);
         case kTagStop:
             return session.query_running(session.active());
         case kTagBegin:
@@ -297,9 +297,10 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         case kTagRefreshObjects:
             return has_db && !session.schema_loading();
         case kTagClose:
-            item.title = (!NSApp.keyWindow || NSApp.keyWindow == _window) && session.is_query_tab(session.active())
-                             ? @"Close Query"
-                             : @"Close Window";
+            item.title = (NSApp.keyWindow && NSApp.keyWindow != _window) || !session.is_query_tab(session.active())
+                             ? @"Close Window"
+                         : session.is_table_tab(session.active()) ? @"Close Tab"
+                                                                  : @"Close Query";
             return YES;
         case kTagNextTab:
         case kTagPreviousTab:

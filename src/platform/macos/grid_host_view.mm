@@ -5,6 +5,7 @@
 #import "sql_editor.hpp"
 
 #include "app_state.hpp"
+#include "db/row_format.hpp"
 #include "frame.hpp"
 #include "render/hud.hpp"
 
@@ -98,7 +99,12 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     layer.opaque = YES;
 }
 
+enum class CopyWhat : uint8_t { Cell, Row, Insert };
+
 }  // namespace
+
+@interface RovaGridView () <NSTextFieldDelegate>
+@end
 
 @implementation RovaGridView {
     CAMetalLayer* _hud;
@@ -125,6 +131,10 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     CGFloat _splitterGrab;
     bool _draggingSidebar;
     CGFloat _sidebarGrab;
+    // One filter field for every table tab, like the editor; _filterTab is the tab whose filter it shows.
+    NSTextField* _filterField;
+    uint32_t _filterTab;
+    Arena _copyBuffer;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -133,6 +143,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
         self.wantsLayer = YES;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         _shownTab = UINT32_MAX;
+        _filterTab = UINT32_MAX;
     }
     return self;
 }
@@ -173,6 +184,19 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     }
     if (!_editor) {
         _editor = [[RovaSqlEditor alloc] initWithHost:self target:self runAction:@selector(runActiveQuery:)];
+    }
+    if (!_filterField) {
+        _filterField = [NSTextField textFieldWithString:@""];
+        _filterField.identifier = @"table.filter";
+        _filterField.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+        _filterField.placeholderString = @"WHERE condition, such as id > 10  \u00B7  \u23CE applies, esc clears";
+        _filterField.bezelStyle = NSTextFieldRoundedBezel;
+        _filterField.usesSingleLineMode = YES;
+        _filterField.cell.scrollable = YES;
+        _filterField.cell.wraps = NO;
+        _filterField.delegate = self;
+        _filterField.hidden = YES;
+        [self addSubview:_filterField];
     }
     [self reloadGeometry];
 
@@ -273,7 +297,7 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     Session& session = app().session;
     uint32_t active = session.active();
     WorkspaceLayout layout = session.layout();
-    if (session.is_query_tab(active) && _editor) {
+    if (session.has_editor(active) && _editor) {
         uint32_t number = session.query_number(active);
         NSRect frame = NSMakeRect(layout.editor.x, layout.editor.y, layout.editor.w, layout.editor.h);
         [_editor showQuery:number dialect:session.query_dialect(active) frame:frame];
@@ -290,6 +314,30 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
         }
         _shownQuery = 0;
     }
+    if (session.is_table_tab(active)) {
+        if (active != _shownTab) {
+            // Ends any editing first, so text typed for one tab never becomes the filter of another.
+            [self.window makeFirstResponder:self];
+        }
+        _filterField.frame = NSMakeRect(layout.results.x + 6, layout.results.y + 4, layout.results.w - 12,
+                                        kTableBarHeightPt - 8);
+        if (_filterTab != active || _filterField.hidden) {
+            StrView filter = session.table_filter(active);
+            _filterField.stringValue = filter.len ? [[NSString alloc] initWithBytes:filter.ptr
+                                                                             length:filter.len
+                                                                           encoding:NSUTF8StringEncoding] ?: @""
+                                                  : @"";
+            _filterTab = active;
+        }
+        _filterField.hidden = NO;
+    } else if (!_filterField.hidden) {
+        bool editing = _filterField.currentEditor != nil;
+        _filterField.hidden = YES;
+        _filterTab = UINT32_MAX;
+        if (editing) {
+            [self.window makeFirstResponder:self];
+        }
+    }
     _shownTab = active;
     [self.window invalidateCursorRectsForView:self];
     session.active_grid().mark_dirty();
@@ -299,6 +347,12 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
 - (void)runActiveQuery:(id)sender {
     Session& session = app().session;
     uint32_t active = session.active();
+    if (session.is_table_tab(active)) {
+        session.reload_table(active);
+        session.active_grid().mark_dirty();
+        [self wake];
+        return;
+    }
     if (!session.is_query_tab(active)) {
         return;
     }
@@ -344,7 +398,13 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     bool can_commit = !session.transaction_failed(index) && !session.query_running(index);
     uint32_t number = session.query_number(index);
     NSAlert* alert = [[NSAlert alloc] init];
-    alert.messageText = [NSString stringWithFormat:@"Query %u has an open transaction", number];
+    StrView schema{};
+    StrView object{};
+    NSString* name = session.table_of(index, &schema, &object)
+                         ? [[NSString alloc] initWithBytes:object.ptr length:object.len encoding:NSUTF8StringEncoding]
+                         : nil;
+    alert.messageText = name ? [NSString stringWithFormat:@"The %@ tab has an open transaction", name]
+                             : [NSString stringWithFormat:@"Query %u has an open transaction", number];
     alert.informativeText = can_commit ? @"Commit it before the tab closes, or roll it back."
                                        : @"Closing the tab rolls it back.";
     if (can_commit) {
@@ -749,7 +809,17 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     GridView& grid = session.active_grid();
     uint64_t row;
     uint32_t col;
-    if (session.shows_grid() && grid.hit_test_cell(x - layout.results.x, y - layout.results.y, &row, &col)) {
+    const float gx = x - layout.results.x;
+    const float gy = y - layout.results.y;
+    const float header_top = grid.viewport().top_inset_pt;
+    // The header row has no hit test of its own, so the column comes from the first body row under it.
+    if (session.is_table_tab(session.active()) && gy >= header_top && gy < header_top + kHeaderHeightPt &&
+        grid.hit_test_cell(gx, header_top + kHeaderHeightPt + 0.5f, &row, &col)) {
+        session.sort_table(session.active(), col);
+        [self wake];
+        return;
+    }
+    if (session.shows_grid() && grid.hit_test_cell(gx, gy, &row, &col)) {
         grid.set_cursor(row, col);
     }
     [self wake];
@@ -775,10 +845,35 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     _draggingSidebar = false;
 }
 
+- (NSMenu*)gridMenuAt:(NSPoint)point {
+    Session& session = app().session;
+    WorkspaceLayout layout = session.layout();
+    GridView& grid = session.active_grid();
+    uint64_t row = 0;
+    uint32_t col = 0;
+    if (!session.shows_grid() ||
+        !grid.hit_test_cell(static_cast<float>(point.x - layout.results.x),
+                            static_cast<float>(point.y - layout.results.y), &row, &col)) {
+        return nil;
+    }
+    [self.window makeFirstResponder:self];
+    session.set_sidebar_focused(false);
+    grid.set_cursor(row, col);
+    [self wake];
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    [menu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Copy Row" action:@selector(copyRow:) keyEquivalent:@""].target = self;
+    if (session.is_table_tab(session.active())) {
+        [menu addItemWithTitle:@"Copy Row as INSERT" action:@selector(copyRowAsInsert:) keyEquivalent:@""].target =
+            self;
+    }
+    return menu;
+}
+
 - (NSMenu*)menuForEvent:(NSEvent*)event {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     if (![self inSidebar:point]) {
-        return nil;
+        return [self gridMenuAt:point];
     }
     Session& session = app().session;
     WorkspaceLayout layout = session.layout();
@@ -813,10 +908,61 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
     [self syncWorkspace];
 }
 
+// The cursor cell, its row as TSV or as INSERT; nil when there is nothing to copy or it is not UTF-8.
+- (NSString*)gridCopyText:(CopyWhat)what {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    GridView& grid = session.active_grid();
+    TableStore* store = grid.store();
+    if (!session.shows_grid() || store == nullptr || grid.cursor_row() >= store->row_count()) {
+        return nil;
+    }
+    StrView text{};
+    bool ok = false;
+    if (what == CopyWhat::Cell) {
+        ok = copy_cell_text(*store, grid.cursor_row(), grid.cursor_col(), _copyBuffer, &text);
+    } else if (what == CopyWhat::Row) {
+        ok = copy_row_tsv(*store, grid.cursor_row(), _copyBuffer, &text);
+    } else {
+        StrView schema{};
+        StrView object{};
+        const SqlDialect dialect = session.query_dialect(active);
+        ok = session.table_of(active, &schema, &object) &&
+             copy_row_insert(dialect, *store, grid.cursor_row(),
+                             dialect == SqlDialect::Sqlite ? StrView{nullptr, 0} : schema, object, _copyBuffer, &text);
+    }
+    NSString* string = ok ? [[NSString alloc] initWithBytes:text.ptr length:text.len encoding:NSUTF8StringEncoding]
+                          : nil;
+    _copyBuffer.release();
+    return string;
+}
+
+- (void)copyFromGrid:(CopyWhat)what {
+    NSString* string = [self gridCopyText:what];
+    if (!string) {
+        NSBeep();
+        return;
+    }
+    [[NSPasteboard generalPasteboard] clearContents];
+    [[NSPasteboard generalPasteboard] setString:string forType:NSPasteboardTypeString];
+}
+
+- (void)copyRow:(id)sender {
+    [self copyFromGrid:CopyWhat::Row];
+}
+
+- (void)copyRowAsInsert:(id)sender {
+    [self copyFromGrid:CopyWhat::Insert];
+}
+
 - (void)copy:(id)sender {
     Session& session = app().session;
     const uint32_t node = session.sidebar_selection();
-    if (!session.sidebar_focused() || node == kNoNode) {
+    if (!session.sidebar_focused()) {
+        [self copyFromGrid:CopyWhat::Cell];
+        return;
+    }
+    if (node == kNoNode) {
         NSBeep();
         return;
     }
@@ -829,10 +975,66 @@ void configure_layer(CAMetalLayer* layer, NSUInteger drawables) {
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem*)item {
+    Session& session = app().session;
+    const bool grid_rows = session.shows_grid() && session.active_tab().store.row_count() > 0;
     if (item.action == @selector(copy:)) {
-        return app().session.sidebar_focused() && app().session.sidebar_selection() != kNoNode;
+        return session.sidebar_focused() ? session.sidebar_selection() != kNoNode : grid_rows;
+    }
+    if (item.action == @selector(copyRow:)) {
+        return grid_rows;
+    }
+    if (item.action == @selector(copyRowAsInsert:)) {
+        return grid_rows && session.is_table_tab(session.active());
+    }
+    if (item.action == @selector(performTextFinderAction:)) {
+        return session.is_table_tab(session.active()) && item.tag == NSTextFinderActionShowFindInterface;
     }
     return YES;
+}
+
+// Edit > Find gives the filter field of a table tab the keyboard; the editor handles it in a query tab.
+- (void)performTextFinderAction:(id)sender {
+    if (!app().session.is_table_tab(app().session.active()) || _filterField.hidden) {
+        NSBeep();
+        return;
+    }
+    [self.window makeFirstResponder:_filterField];
+}
+
+#pragma mark Table filter
+
+- (void)applyFilter:(NSString*)text {
+    Session& session = app().session;
+    const char* utf8 = text.UTF8String ?: "";
+    session.set_table_filter(session.active(), StrView{utf8, static_cast<uint32_t>(strlen(utf8))});
+    session.active_grid().mark_dirty();
+    [self wake];
+}
+
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)selector {
+    if (control != _filterField) {
+        return NO;
+    }
+    Session& session = app().session;
+    if (selector == @selector(insertNewline:)) {
+        [self applyFilter:_filterField.stringValue];
+        return YES;
+    }
+    if (selector == @selector(cancelOperation:)) {
+        const bool typed = _filterField.stringValue.length > 0;
+        _filterField.stringValue = @"";
+        if (session.table_filter(session.active()).len > 0) {
+            [self applyFilter:@""];
+        } else if (!typed) {
+            [self.window makeFirstResponder:self];
+        }
+        return YES;
+    }
+    if (selector == @selector(insertTab:) || selector == @selector(insertBacktab:)) {
+        [self.window makeFirstResponder:self];
+        return YES;
+    }
+    return NO;
 }
 
 - (BOOL)resignFirstResponder {
