@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+      pull-requests: read
     defaults:
       run:
         shell: bash
@@ -90,6 +91,7 @@ jobs:
       # A manual run after the version bump previews in its summary the notes the tag will get.
       - name: Release notes
         env:
+          GH_TOKEN: ${{ github.token }}
           DMG: ${{ steps.version.outputs.dmg }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |

@@ -4,14 +4,7 @@ A release is a `vMAJOR.MINOR.PATCH` tag on main. Pushing the tag runs the [relea
 
 ## Release notes
 
-The notes open with `docs/releases/<version>.md` when the release has one, a few lines written by hand on what is new. Then come the commits since the previous tag grouped by the type their subject starts with, the disk image with its SHA-256, the client libraries the app carries and the link to the full changelog
-
-| Subject | Section |
-| --- | --- |
-| `feat: ...` | Features |
-| `fix: ...` | Fixes |
-| `perf: ...` | Performance |
-| anything else | Other changes |
+The notes open with `docs/releases/<version>.md` when the release has one, a few lines written by hand on what is new. Then come the pull requests since the previous tag under What's Changed, oldest first, one line each as GitHub writes its generated notes, for example `* feat: open tables in tabs of their own by @untilu29 in https://github.com/myaiware/rova/pull/11`. Then the disk image with its SHA-256, the client libraries the app carries and the link to the full changelog
 
 A squash merge makes the pull request title the subject, so write the title for someone who uses Rova: what changed, without a full stop, for example `feat: open tables in tabs of their own`
 
