@@ -42,6 +42,10 @@ run() {
     if ! "$@" > "$work/$name.log" 2>&1; then
         echo "build_client_libs: $name failed, last lines of $work/$name.log:" >&2
         tail -40 "$work/$name.log" >&2
+        if [ -f config.log ]; then
+            echo "build_client_libs: last lines of $PWD/config.log:" >&2
+            tail -40 config.log >&2
+        fi
         exit 1
     fi
 }
@@ -84,6 +88,8 @@ if [ "$mysql_source" -eq 1 ]; then
 fi
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
+# Apple clang for every library: a GNU gcc earlier in PATH rejects -arch.
+export CC=clang CXX=clang++
 arch_flags="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 jobs=$(sysctl -n hw.ncpu)
 stamps="$prefix/share/rova-clientlibs"
