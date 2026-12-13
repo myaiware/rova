@@ -28,7 +28,7 @@ jobs:
         # homebrew: what a local build uses. embedded: what release.yml ships, built from pinned sources into the app.
         libs: [homebrew, embedded]
     env:
-      LIBS: ${{ matrix.libs }}
+      CLIENT_LIBS: ${{ matrix.libs }}
     defaults:
       run:
         shell: bash
@@ -81,7 +81,7 @@ jobs:
 
       - name: Configure
         run: |
-          if [ "$LIBS" = embedded ]; then
+          if [ "$CLIENT_LIBS" = embedded ]; then
             prefix="$RUNNER_TEMP/clientlibs"
             libs=(-DROVA_PQ_PREFIX="$prefix" -DROVA_MYSQL_PREFIX="$prefix" -DROVA_EMBED_CLIENT_LIBS=ON)
           else
