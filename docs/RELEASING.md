@@ -19,11 +19,11 @@ A squash merge makes the pull request title the subject, so write the title for 
 
 1. Open a pull request `chore: release X.Y.Z` that sets `project(Rova VERSION X.Y.Z ...)` in CMakeLists.txt, updates the README where the release changes it and adds `docs/releases/X.Y.Z.md` when the release deserves a summary. The notes leave this commit out
 2. Preview the notes with `scripts/release_notes.sh vX.Y.Z`, which covers HEAD until the tag exists. A manual run of the release workflow on this branch shows them in its summary too
-3. Merge the pull request, wait until CI passes on main, then tag the merge commit and push only the tag:
+3. Merge the pull request, wait until CI passes on main, then tag the merge commit with an annotated tag like v0.1.0 and push only the tag:
 
    ```sh
    git switch main && git pull --ff-only
-   git tag vX.Y.Z
+   git tag -a vX.Y.Z -m "Rova X.Y.Z"
    git push origin vX.Y.Z
    ```
 
