@@ -84,15 +84,17 @@ endif()
 
 set(ROVA_SHADER_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/shaders/grid.metal)
 set(ROVA_METALLIB "")
+# Otherwise the metal compiler targets the SDK's macOS version instead of the deployment target.
+set(ROVA_METAL_TARGET -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
 execute_process(
-  COMMAND xcrun -sdk macosx metal -c ${ROVA_SHADER_SOURCE} -o ${CMAKE_BINARY_DIR}/metal_probe.air
+  COMMAND xcrun -sdk macosx metal ${ROVA_METAL_TARGET} -c ${ROVA_SHADER_SOURCE} -o ${CMAKE_BINARY_DIR}/metal_probe.air
   RESULT_VARIABLE ROVA_METAL_PROBE_RESULT
   OUTPUT_QUIET ERROR_QUIET)
 if(ROVA_METAL_PROBE_RESULT EQUAL 0)
   set(ROVA_METALLIB ${CMAKE_BINARY_DIR}/default.metallib)
   add_custom_command(
     OUTPUT ${ROVA_METALLIB}
-    COMMAND xcrun -sdk macosx metal -c ${ROVA_SHADER_SOURCE} -o ${CMAKE_BINARY_DIR}/grid.air
+    COMMAND xcrun -sdk macosx metal ${ROVA_METAL_TARGET} -c ${ROVA_SHADER_SOURCE} -o ${CMAKE_BINARY_DIR}/grid.air
     COMMAND xcrun -sdk macosx metallib ${CMAKE_BINARY_DIR}/grid.air -o ${ROVA_METALLIB}
     DEPENDS ${ROVA_SHADER_SOURCE}
     COMMENT "Compiling shaders/grid.metal into default.metallib"
