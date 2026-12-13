@@ -69,5 +69,11 @@ jobs:
             exit 1
           fi
 
+      # The live server tests skip themselves when a client library is missing, which must not pass here.
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          ctest --test-dir build --output-on-failure --verbose 2>&1 | tee test.log
+          if grep ": skipped" test.log; then
+            echo "::error::A live server test was skipped"
+            exit 1
+          fi
