@@ -82,7 +82,13 @@ bool bind(void* lib, const char* name, Fn* out, bool required = true) {
 }
 
 void load_pq() {
-    void* lib = dlopen(ROVA_LIBPQ_DYLIB, RTLD_NOW | RTLD_LOCAL);
+    void* lib = nullptr;
+#ifdef ROVA_LIBPQ_EMBEDDED
+    lib = dlopen("@executable_path/../Frameworks/" ROVA_LIBPQ_EMBEDDED, RTLD_NOW | RTLD_LOCAL);
+#endif
+    if (lib == nullptr) {
+        lib = dlopen(ROVA_LIBPQ_DYLIB, RTLD_NOW | RTLD_LOCAL);
+    }
     if (lib == nullptr) {
         lib = dlopen("libpq.5.dylib", RTLD_NOW | RTLD_LOCAL);
     }
