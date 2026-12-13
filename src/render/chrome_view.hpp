@@ -14,6 +14,13 @@ inline constexpr float kSplitterHeightPt = 6.0f;
 inline constexpr float kEditorMinHeightPt = 60.0f;
 inline constexpr float kResultsMinHeightPt = 90.0f;
 inline constexpr uint32_t kMaxWorkspaceTabs = 40;
+inline constexpr float kSidebarDefaultWidthPt = 240.0f;
+inline constexpr float kSidebarMinWidthPt = 140.0f;
+inline constexpr float kSidebarMaxWidthPt = 640.0f;
+// The editor and results keep at least this width while the sidebar is shown.
+inline constexpr float kMainMinWidthPt = 280.0f;
+// The line between the sidebar and the rest; its hit area is wider.
+inline constexpr float kSidebarSplitterWidthPt = 1.0f;
 
 struct WorkspaceTab {
     StrView label;
@@ -34,13 +41,16 @@ struct WorkspaceChrome {
 // Rectangles in points with a top-left origin; every edge falls on a whole drawable pixel.
 struct WorkspaceLayout {
     RectPt tab_bar;
+    // Both have zero width while the sidebar is hidden.
+    RectPt sidebar;
+    RectPt sidebar_splitter;
     RectPt editor;
     RectPt splitter;
     RectPt results;
     RectPt status_bar;
 };
 
-enum class ChromeHitKind : uint8_t { None, Tab, CloseTab, AddTab, Splitter };
+enum class ChromeHitKind : uint8_t { None, Tab, CloseTab, AddTab, Splitter, SidebarSplitter };
 
 struct ChromeHit {
     ChromeHitKind kind;
@@ -56,7 +66,10 @@ public:
     const GridViewport& viewport() const { return viewport_; }
 
     // The editor keeps at least kEditorMinHeightPt and the results kResultsMinHeightPt while the window allows it.
-    WorkspaceLayout layout(bool editor, float editor_height_pt) const;
+    // A sidebar width of 0 hides it; otherwise it spans from the tab bar to the status bar on the left, clamped to
+    // kSidebarMinWidthPt and kSidebarMaxWidthPt while leaving kMainMinWidthPt, and the editor, splitter and results
+    // move right of it.
+    WorkspaceLayout layout(bool editor, float editor_height_pt, float sidebar_width_pt = 0) const;
     GridViewport results_viewport(const WorkspaceLayout& layout) const;
 
     // Hit rectangles come from the last build.
@@ -74,6 +87,7 @@ private:
     uint32_t drawn_tabs_ = 0;
     RectPt add_rect_ = {};
     RectPt splitter_rect_ = {};
+    RectPt sidebar_splitter_rect_ = {};
 };
 
 // Moves quads built for a pane at the origin to the pane's place in the drawable.

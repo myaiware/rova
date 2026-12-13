@@ -7,6 +7,7 @@
 #include "render/grid_view.hpp"
 #include "render/hud.hpp"
 #include "render/metal_renderer.hpp"
+#include "render/sidebar_view.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -366,6 +367,306 @@ static void test_hud() {
     printf("hud ok: %s\n", buf);
 }
 
+static void test_sidebar_layout() {
+    ChromeView chrome;
+    chrome.set_viewport({1280, 800, 2, 28, 78, 456});
+    for (int editor = 0; editor < 2; ++editor) {
+        WorkspaceLayout old = chrome.layout(editor, 300);
+        WorkspaceLayout hidden = chrome.layout(editor, 300, 0);
+        CHECK(memcmp(&old, &hidden, sizeof old) == 0);
+        CHECK(hidden.sidebar.w == 0 && hidden.sidebar.x == 0 && hidden.sidebar_splitter.w == 0);
+        CHECK(hidden.editor.x == 0 && hidden.results.x == 0 && hidden.results.w == 1280);
+        CHECK(chrome.layout(editor, 300, -5).results.x == 0);
+    }
+
+    WorkspaceLayout shown = chrome.layout(true, 300, kSidebarDefaultWidthPt);
+    CHECK(shown.sidebar.x == 0 && shown.sidebar.y == 28 && shown.sidebar.w == kSidebarDefaultWidthPt);
+    CHECK(shown.sidebar.y + shown.sidebar.h == shown.status_bar.y);
+    CHECK(shown.sidebar_splitter.x == shown.sidebar.w && shown.sidebar_splitter.w == kSidebarSplitterWidthPt);
+    CHECK(shown.sidebar_splitter.y == 28 && shown.sidebar_splitter.h == shown.sidebar.h);
+    const float left = shown.sidebar.w + shown.sidebar_splitter.w;
+    CHECK(shown.editor.x == left && shown.splitter.x == left && shown.results.x == left);
+    CHECK(shown.editor.w == 1280 - left && shown.splitter.w == shown.editor.w && shown.results.w == shown.editor.w);
+    CHECK(shown.tab_bar.w == 1280 && shown.status_bar.w == 1280 && shown.tab_bar.x == 0);
+    CHECK(shown.editor.h == 300 && shown.results.y + shown.results.h == shown.status_bar.y);
+    WorkspaceLayout flat = chrome.layout(false, 300, kSidebarDefaultWidthPt);
+    CHECK(flat.results.x == left && flat.results.y == 28 && flat.results.w == 1280 - left && flat.editor.h == 0);
+    CHECK(chrome.results_viewport(shown).width_pt == 1280 - left);
+
+    CHECK(chrome.layout(true, 300, 10).sidebar.w == kSidebarMinWidthPt);
+    CHECK(chrome.layout(true, 300, 5000).sidebar.w == kSidebarMaxWidthPt);
+    CHECK(chrome.layout(true, 300, 333).sidebar.w == 333);
+
+    // Narrower than min sidebar + min main: the sidebar keeps its minimum and the main area shrinks.
+    chrome.set_viewport({400, 300, 2, 28, 0, 0});
+    WorkspaceLayout tight = chrome.layout(true, 100, 300);
+    CHECK(tight.sidebar.w == kSidebarMinWidthPt);
+    CHECK(tight.results.x == kSidebarMinWidthPt + kSidebarSplitterWidthPt && tight.results.w == 400 - tight.results.x);
+    chrome.set_viewport({200, 300, 2, 28, 0, 0});
+    WorkspaceLayout slim = chrome.layout(true, 100, 300);
+    CHECK(slim.sidebar.w == kSidebarMinWidthPt && slim.results.w == 200 - slim.results.x && slim.results.w > 0);
+    // Narrower than the minimum sidebar: the sidebar never grows past the window.
+    chrome.set_viewport({100, 300, 2, 28, 0, 0});
+    WorkspaceLayout tiny = chrome.layout(true, 100, 300);
+    CHECK(tiny.sidebar.w + tiny.sidebar_splitter.w <= 100 && tiny.results.w >= 0 && tiny.editor.w >= 0);
+    CHECK(tiny.results.x + tiny.results.w <= 100);
+
+    chrome.set_viewport({800, 400, 2, 28, 0, 0});
+    WorkspaceLayout clamped = chrome.layout(true, 100, 900);
+    CHECK(clamped.sidebar.w == 800 - kMainMinWidthPt - 1 && clamped.results.w >= kMainMinWidthPt);
+
+    const float scales[3] = {1, 1.5f, 2};
+    for (float scale : scales) {
+        chrome.set_viewport({1280.3f, 800.7f, scale, 27.9f, 10, 10});
+        WorkspaceLayout odd = chrome.layout(true, 41.3f, 187.3f);
+        CHECK(std::fabs(odd.sidebar.w - std::round(187.3f * scale) / scale) < 1e-3f);
+        CHECK(snapped(odd.sidebar, scale) && snapped(odd.sidebar_splitter, scale) && snapped(odd.editor, scale));
+        CHECK(snapped(odd.splitter, scale) && snapped(odd.results, scale));
+        CHECK(on_pixels(odd.sidebar.w, scale) && on_pixels(odd.sidebar_splitter.x + odd.sidebar_splitter.w, scale));
+        CHECK(on_pixels(odd.results.x, scale) && on_pixels(odd.results.x + odd.results.w, scale));
+        CHECK(odd.sidebar_splitter.w * scale >= 1 - 1e-3f);
+    }
+    printf("sidebar layout ok\n");
+}
+
+static const float kSplitterSlopPt = 3.0f;
+
+static void test_sidebar_chrome_hits() {
+    CTFontRef font = menlo();
+    GlyphAtlas atlas;
+    CHECK(atlas.init(font, nullptr, 12, 2, 16));
+    CFRelease(font);
+    Arena arena;
+    CHECK(arena.reserve(kMaxQuadsPerPass * sizeof(GpuQuad)));
+    GpuQuad* quads = arena.alloc_array<GpuQuad>(kMaxQuadsPerPass);
+    CHECK(quads);
+
+    ChromeView chrome;
+    chrome.set_viewport({1280, 800, 2, 28, 78, 456});
+    WorkspaceLayout layout = chrome.layout(true, 300, 240);
+    WorkspaceTab tabs[1] = {{{"Query 1", 7}, true, true, false}};
+    WorkspaceChrome wc = {tabs, 1, true, {"ok", 2}, {nullptr, 0}};
+    uint32_t n = chrome.build(atlas, wc, layout, quads, kMaxQuadsPerPass);
+    CHECK(n > 0 && finite_quads(quads, n));
+    const float line_x = layout.sidebar_splitter.x;
+    uint32_t line_quads = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        line_quads += quads[i].flags == kQuadSolid && quads[i].x == line_x * 2 && quads[i].w == 2 &&
+                      quads[i].y == 56 && quads[i].h == layout.sidebar_splitter.h * 2;
+    }
+    CHECK(line_quads == 1);
+    const float mid = layout.sidebar_splitter.y + 100;
+    CHECK(chrome.hit_test(line_x, mid).kind == ChromeHitKind::SidebarSplitter);
+    CHECK(chrome.hit_test(line_x - kSplitterSlopPt + 0.5f, mid).kind == ChromeHitKind::SidebarSplitter);
+    CHECK(chrome.hit_test(line_x + 1 + kSplitterSlopPt - 0.5f, mid).kind == ChromeHitKind::SidebarSplitter);
+    CHECK(chrome.hit_test(line_x - kSplitterSlopPt - 1, mid).kind == ChromeHitKind::None);
+    CHECK(chrome.hit_test(line_x + 1 + kSplitterSlopPt + 1, mid).kind == ChromeHitKind::None);
+    CHECK(chrome.hit_test(line_x, layout.status_bar.y + 2).kind == ChromeHitKind::None);
+    CHECK(chrome.hit_test(line_x, 20).kind != ChromeHitKind::SidebarSplitter);
+    CHECK(chrome.hit_test(layout.results.x + 100, layout.splitter.y + 2).kind == ChromeHitKind::Splitter);
+
+    // The splitter starts below the tab bar, which keeps its own hits.
+    ChromeView overlap;
+    overlap.set_viewport({1280, 800, 2, 28, 0, 0});
+    WorkspaceLayout ol = overlap.layout(true, 300, 140);
+    n = overlap.build(atlas, wc, ol, quads, kMaxQuadsPerPass);
+    CHECK(overlap.hit_test(20, 14).kind == ChromeHitKind::Tab);
+    CHECK(overlap.hit_test(ol.sidebar_splitter.x, ol.tab_bar.h - 0.5f).kind != ChromeHitKind::SidebarSplitter);
+
+    n = chrome.build(atlas, wc, chrome.layout(true, 300, 0), quads, kMaxQuadsPerPass);
+    CHECK(chrome.hit_test(line_x, mid).kind == ChromeHitKind::None);
+    printf("sidebar chrome ok\n");
+}
+
+static void test_sidebar_view() {
+    CTFontRef font = menlo();
+    GlyphAtlas atlas;
+    CHECK(atlas.init(font, nullptr, 12, 2, 16));
+    CFRelease(font);
+    Arena arena;
+    CHECK(arena.reserve(kMaxQuadsPerPass * sizeof(GpuQuad)));
+    GpuQuad* quads = arena.alloc_array<GpuQuad>(kMaxQuadsPerPass);
+    CHECK(quads);
+
+    SidebarView view;
+    view.set_char_width(atlas.advance_pt());
+    view.set_viewport({240, 326, 2, 0, 0, 0});
+    const double rh = kSidebarRowHeightPt;
+    const double area = 326 - kSidebarFilterHeightPt;
+    CHECK(view.visible_row_capacity() == uint32_t(std::ceil(area / rh)) + 1);
+    CHECK(view.page_rows() == uint32_t(std::floor(area / rh)));
+    CHECK(view.max_scroll_y() == 0 && view.scroll_y() == 0 && view.first_visible_row() == 0);
+
+    view.set_row_count(10);
+    view.scroll_by(500);
+    CHECK(view.scroll_y() == 0);
+    view.set_row_count(1000);
+    CHECK(view.max_scroll_y() == 1000 * rh - area);
+    view.scroll_by(-30);
+    CHECK(view.scroll_y() == 0);
+    view.scroll_by(rh * 5 + 3);
+    CHECK(view.first_visible_row() == 5 && view.scroll_y() == rh * 5 + 3);
+    view.scroll_by(1e12);
+    CHECK(view.scroll_y() == view.max_scroll_y());
+    view.set_row_count(20);
+    CHECK(view.scroll_y() == 20 * rh - area);
+    view.set_viewport({240, 800, 2, 0, 0, 0});
+    CHECK(view.scroll_y() == 0);
+    view.set_viewport({240, 326, 2, 0, 0, 0});
+
+    view.set_row_count(100);
+    view.scroll_by(-1e9);
+    view.scroll_to_row(5);
+    CHECK(view.scroll_y() == 0);
+    view.scroll_to_row(50);
+    CHECK(view.scroll_y() == 51 * rh - area);
+    double at = view.scroll_y();
+    view.scroll_to_row(50);
+    CHECK(view.scroll_y() == at);
+    view.scroll_to_row(30);
+    CHECK(view.scroll_y() == 30 * rh);
+    view.scroll_to_row(31);
+    CHECK(view.scroll_y() == 30 * rh);
+    view.scroll_to_row(99);
+    CHECK(view.scroll_y() == view.max_scroll_y());
+    view.scroll_to_row(100000);
+    CHECK(view.scroll_y() == view.max_scroll_y());
+
+    // 10M rows: the offset stays exact in double.
+    view.set_row_count(10000000);
+    view.scroll_to_row(9999999);
+    CHECK(view.scroll_y() == 1e7 * rh - area && view.first_visible_row() == 9999999 - view.page_rows());
+    view.set_row_count(0);
+    CHECK(view.scroll_y() == 0);
+
+    view.set_viewport({240, 20, 2, 0, 0, 0});
+    CHECK(view.page_rows() == 1 && view.visible_row_capacity() == 1);
+    view.set_viewport({240, 326, 2, 0, 0, 0});
+
+    SidebarRow rows[8];
+    rows[0] = {{"public", 6}, {nullptr, 0}, 0, SidebarIcon::Schema, SidebarDisclosure::Expanded};
+    rows[1] = {{"Tables", 6}, {"3", 1}, 1, SidebarIcon::Folder, SidebarDisclosure::Expanded};
+    rows[2] = {{"users", 5}, {nullptr, 0}, 2, SidebarIcon::Table, SidebarDisclosure::Collapsed};
+    rows[3] = {{"id", 2}, {"bigint", 6}, 3, SidebarIcon::KeyColumn, SidebarDisclosure::None};
+    rows[4] = {{"name", 4}, {"text", 4}, 3, SidebarIcon::Column, SidebarDisclosure::None};
+    rows[5] = {{"a_view_with_a_very_long_name_that_cannot_fit_in_the_pane", 53}, {"view", 4}, 2, SidebarIcon::View,
+               SidebarDisclosure::Collapsed};
+    rows[6] = {{"mv", 2}, {nullptr, 0}, 2, SidebarIcon::MatView, SidebarDisclosure::None};
+    rows[7] = {{"deep", 4}, {"x", 1}, 200, SidebarIcon::Table, SidebarDisclosure::Collapsed};
+    view.set_row_count(8);
+    SidebarChrome sc = {{nullptr, 0}, {"Filter", 6}, {nullptr, 0}, 2, true};
+    uint32_t n = view.build(atlas, sc, rows, 8, quads, kMaxQuadsPerPass);
+    CHECK(n > 20 && finite_quads(quads, n));
+    for (uint32_t cp : {0x25B8u, 0x25BEu}) {
+        GlyphRef g = atlas.glyph(cp, FontFace::Regular);
+        uint32_t lit = 0;
+        for (uint32_t y = g.y; y < g.y + g.h; ++y) {
+            for (uint32_t x = g.x; x < g.x + g.w; ++x) {
+                lit += atlas.pixels().base()[size_t(y) * atlas.pitch() + x] > 0;
+            }
+        }
+        CHECK(g.w > 0 && lit > 0);
+    }
+    const float pane_w = 240 * 2;
+    for (uint32_t i = 0; i < n; ++i) {
+        CHECK(quads[i].x >= 0 && quads[i].x + quads[i].w <= pane_w);
+    }
+    CHECK(quads[0].x == 0 && quads[0].y == 0 && quads[0].w == pane_w);
+    const float selected_y = std::round((kSidebarFilterHeightPt + 2 * kSidebarRowHeightPt) * 2);
+    auto selections = [&](uint32_t count) {
+        uint32_t found = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            found += quads[i].flags == kQuadSolid && quads[i].x == 0 && quads[i].w == pane_w &&
+                     quads[i].y == selected_y && quads[i].h == kSidebarRowHeightPt * 2;
+        }
+        return found;
+    };
+    CHECK(selections(n) == 1);
+    sc.focused = false;
+    uint32_t n_idle = view.build(atlas, sc, rows, 8, quads, kMaxQuadsPerPass);
+    CHECK(selections(n_idle) == 1 && n_idle == n);
+    sc.selected_row = kNoSidebarRow;
+    CHECK(view.build(atlas, sc, rows, 8, quads, kMaxQuadsPerPass) == n - 1);
+    sc.selected_row = 2;
+    sc.focused = true;
+
+    SidebarChrome msg = sc;
+    msg.message = {"Loading", 7};
+    uint32_t n_msg = view.build(atlas, msg, rows, 8, quads, kMaxQuadsPerPass);
+    CHECK(n_msg > 0 && n_msg < n / 2 && selections(n_msg) == 0);
+    CHECK(view.build(atlas, msg, nullptr, 0, quads, kMaxQuadsPerPass) == n_msg);
+
+    // No write past the capacity.
+    for (uint32_t cap = 0; cap < 40; ++cap) {
+        for (uint32_t i = 0; i < 64; ++i) {
+            quads[cap + i].w = -7;
+        }
+        uint32_t got = view.build(atlas, sc, rows, 8, quads, cap);
+        CHECK(got == std::min(cap, n));
+        CHECK(quads[cap].w == -7);
+    }
+    CHECK(view.build(atlas, sc, nullptr, 0, quads, kMaxQuadsPerPass) > 0);
+
+    view.set_viewport({60, 326, 2, 0, 0, 0});
+    n = view.build(atlas, sc, rows, 8, quads, kMaxQuadsPerPass);
+    for (uint32_t i = 0; i < n; ++i) {
+        CHECK(quads[i].x >= 0 && quads[i].x + quads[i].w <= 120);
+    }
+    view.set_viewport({240, 326, 2, 0, 0, 0});
+
+    uint32_t row = 99;
+    bool disclosure = true;
+    n = view.build(atlas, sc, rows, 2, quads, kMaxQuadsPerPass);
+    CHECK(!view.hit_test(10, 5, &row, &disclosure) && !disclosure && row == 99);
+    CHECK(view.hit_filter(10, 5) && view.hit_filter(0, 0) && !view.hit_filter(10, kSidebarFilterHeightPt));
+    CHECK(!view.hit_filter(240, 5) && !view.hit_filter(-1, 5));
+    // Row 2 was not part of the last build: no disclosure.
+    const float y2 = kSidebarFilterHeightPt + 2 * rh + 3;
+    CHECK(view.hit_test(8 + 2 * kSidebarIndentPt + 2, y2, &row, &disclosure) && row == 2 && !disclosure);
+
+    view.build(atlas, sc, rows, 8, quads, kMaxQuadsPerPass);
+    const float row_y = kSidebarFilterHeightPt + 11;
+    CHECK(view.hit_test(100, row_y, &row, &disclosure) && row == 0 && !disclosure);
+    CHECK(view.hit_test(8 + 2, row_y, &row, &disclosure) && row == 0 && disclosure);
+    CHECK(view.hit_test(2, row_y, &row, &disclosure) && row == 0 && !disclosure);
+    const float slot = std::ceil(atlas.advance_pt() * 2);
+    CHECK(view.hit_test(8 + slot - 0.5f, row_y, &row, &disclosure) && disclosure);
+    CHECK(view.hit_test(8 + slot + 0.5f, row_y, &row, &disclosure) && !disclosure);
+    CHECK(view.hit_test(8 + 2 * kSidebarIndentPt + 2, y2, &row, &disclosure) && row == 2 && disclosure);
+    CHECK(view.hit_test(8 + 1 * kSidebarIndentPt + 2, y2, &row, &disclosure) && row == 2 && !disclosure);
+    const float y3 = kSidebarFilterHeightPt + 3 * rh + 3;
+    CHECK(view.hit_test(8 + 3 * kSidebarIndentPt + 2, y3, &row, &disclosure) && row == 3 && !disclosure);
+    CHECK(view.hit_test(8 + 3 * kSidebarIndentPt + 2, y3, &row, nullptr) && row == 3);
+    CHECK(!view.hit_test(100, kSidebarFilterHeightPt + 8 * rh + 1, &row, &disclosure) && !disclosure);
+    CHECK(!view.hit_test(-1, row_y, &row, &disclosure) && !view.hit_test(240, row_y, &row, &disclosure));
+    CHECK(!view.hit_test(100, 326, &row, &disclosure));
+
+    view.set_row_count(100);
+    view.scroll_by(rh * 10 + 5);
+    CHECK(view.hit_test(10, kSidebarFilterHeightPt + 1, &row, &disclosure) && row == 10 && !disclosure);
+    CHECK(view.hit_test(10, kSidebarFilterHeightPt + 15, &row, &disclosure) && row == 10);
+    CHECK(view.hit_test(10, kSidebarFilterHeightPt + 17, &row, &disclosure) && row == 11);
+
+    SidebarView tall;
+    tall.set_char_width(atlas.advance_pt());
+    tall.set_viewport({240, 1200, 2, 0, 0, 0});
+    tall.set_row_count(100000);
+    tall.scroll_by(1234.5);
+    SidebarRow full[64];
+    for (uint32_t i = 0; i < 64; ++i) {
+        full[i] = rows[i % 7];
+    }
+    uint32_t visible = std::min(tall.visible_row_capacity(), 64u);
+    CHECK(visible >= 50);
+    uint64_t start = monotonic_ns();
+    uint32_t sink = 0;
+    for (int i = 0; i < 1000; ++i) {
+        sink += tall.build(atlas, sc, full, visible, quads, kMaxQuadsPerPass);
+    }
+    double us = double(monotonic_ns() - start) / 1000.0 / 1000.0;
+    printf("sidebar view ok: %u quads, %.1f us per build\n", sink / 1000, us);
+}
+
 static id<MTLLibrary> make_library(id<MTLDevice> device) {
     char shader_path[1024];
     snprintf(shader_path, sizeof shader_path, "%s", __FILE__);
@@ -434,7 +735,7 @@ static void test_scale_switch(id<MTLDevice> device, id<MTLLibrary> library) {
     id<MTLTexture> retina = make_target(device, w * 2, h * 2);
     id<MTLTexture> target = make_target(device, w, h);
     Arena arena;
-    CHECK(arena.reserve(page_round_up(size_t(w) * h * 4 * 2)));
+    CHECK(arena.reserve(page_round_up(size_t(w) * h * 4 * 4)));
     uint8_t* switched = static_cast<uint8_t*>(arena.alloc(size_t(w) * h * 4));
     uint8_t* fresh = static_cast<uint8_t*>(arena.alloc(size_t(w) * h * 4));
     CHECK(switched && fresh);
@@ -543,6 +844,80 @@ static void test_chrome_covers_grid(id<MTLDevice> device, id<MTLLibrary> library
     printf("chrome cover: %u grid quads past the results area, %u pixels differ outside it, %u inside\n", overflow,
            outside_diff, inside_diff);
     CHECK(overflow > 0 && outside_diff == 0 && inside_diff > 0);
+    renderer.shutdown();
+}
+
+// Sidebar quads moved into place under the chrome in one pass; the image is written for a visual check.
+static void test_sidebar_render(id<MTLDevice> device, id<MTLLibrary> library) {
+    CTFontRef font = menlo();
+    MetalRenderer renderer;
+    CHECK(renderer.init(device, library, MTLPixelFormatBGRA8Unorm, font, nullptr, 12, 2));
+    CFRelease(font);
+    const float scale = 2;
+    const uint32_t w = 1000, h = 660;
+    ChromeView chrome;
+    chrome.set_viewport({w / scale, h / scale, scale, 28, 78, 120});
+    WorkspaceLayout layout = chrome.layout(true, 120, 240);
+
+    SidebarView sidebar;
+    sidebar.set_char_width(renderer.atlas().advance_pt());
+    sidebar.set_viewport({layout.sidebar.w, layout.sidebar.h, scale, 0, 0, 0});
+    SidebarRow rows[14];
+    rows[0] = {{"public", 6}, {nullptr, 0}, 0, SidebarIcon::Schema, SidebarDisclosure::Expanded};
+    rows[1] = {{"Tables", 6}, {"3", 1}, 1, SidebarIcon::Folder, SidebarDisclosure::Expanded};
+    rows[2] = {{"users", 5}, {nullptr, 0}, 2, SidebarIcon::Table, SidebarDisclosure::Expanded};
+    rows[3] = {{"id", 2}, {"bigint", 6}, 3, SidebarIcon::KeyColumn, SidebarDisclosure::None};
+    rows[4] = {{"email", 5}, {"text", 4}, 3, SidebarIcon::Column, SidebarDisclosure::None};
+    rows[5] = {{"orders_with_a_really_long_table_name_here", 40}, {"int4", 4}, 2, SidebarIcon::Table,
+               SidebarDisclosure::Collapsed};
+    rows[6] = {{"orders", 6}, {nullptr, 0}, 2, SidebarIcon::Table, SidebarDisclosure::Collapsed};
+    rows[7] = {{"Views", 5}, {"2", 1}, 1, SidebarIcon::Folder, SidebarDisclosure::Expanded};
+    rows[8] = {{"active_users", 12}, {nullptr, 0}, 2, SidebarIcon::View, SidebarDisclosure::Collapsed};
+    rows[9] = {{"daily_totals", 12}, {nullptr, 0}, 2, SidebarIcon::MatView, SidebarDisclosure::Collapsed};
+    rows[10] = {{"audit", 5}, {nullptr, 0}, 0, SidebarIcon::Schema, SidebarDisclosure::Collapsed};
+    rows[11] = {{"\xe6\x9d\xb1\xe4\xba\xac", 6}, {nullptr, 0}, 0, SidebarIcon::Schema, SidebarDisclosure::Collapsed};
+    rows[12] = {{"id", 2}, {"integer", 7}, 3, SidebarIcon::KeyColumn, SidebarDisclosure::None};
+    rows[13] = {{"created_at", 10}, {"timestamptz", 11}, 3, SidebarIcon::Column, SidebarDisclosure::None};
+    sidebar.set_row_count(14);
+    SidebarChrome sc = {{nullptr, 0}, {"Filter", 6}, {nullptr, 0}, 3, true};
+
+    WorkspaceTab tabs[1] = {{{"Query 1", 7}, true, true, false}};
+    WorkspaceChrome wc = {tabs, 1, true, {"14 rows", 7}, {"Run a query", 11}};
+    id<MTLTexture> target = make_target(device, w, h);
+    Arena arena;
+    CHECK(arena.reserve(page_round_up(size_t(w) * h * 4 * 4)));
+    uint8_t* pixels = static_cast<uint8_t*>(arena.alloc(size_t(w) * h * 4));
+    CHECK(pixels);
+
+    PassSlot slot;
+    CHECK(renderer.begin_pass(&slot));
+    uint32_t n = sidebar.build(renderer.atlas(), sc, rows, 14, slot.quads, slot.capacity);
+    offset_quads(slot.quads, n, std::round(layout.sidebar.x * scale), std::round(layout.sidebar.y * scale));
+    n += chrome.build(renderer.atlas(), wc, layout, slot.quads + n, slot.capacity - n);
+    PassTarget pt = {};
+    pt.texture = target;
+    pt.clear = true;
+    pt.clear_rgba[0] = 0x1E / 255.0f;
+    pt.clear_rgba[1] = 0x1F / 255.0f;
+    pt.clear_rgba[2] = 0x23 / 255.0f;
+    pt.clear_rgba[3] = 1;
+    pt.wait_until_completed = true;
+    CHECK(renderer.end_pass(slot, n, pt));
+    renderer.wait_idle();
+    [target getBytes:pixels bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+
+    auto at = [&](uint32_t x, uint32_t y) { return pixels + (size_t(y) * w + x) * 4; };
+    const uint8_t* inside = at(400, 400);
+    CHECK(inside[2] == 0x1A && inside[1] == 0x1B && inside[0] == 0x1F);
+    const uint32_t line_px = uint32_t(layout.sidebar_splitter.x * scale);
+    const uint8_t* line = at(line_px, 400);
+    CHECK(line[2] == 0x2A && line[1] == 0x2C && line[0] == 0x31);
+    const uint8_t* main_area = at(line_px + 40, 560);
+    CHECK(main_area[2] == 0x1E && main_area[1] == 0x1F && main_area[0] == 0x23);
+    char path[256];
+    snprintf(path, sizeof path, "%s/sidebar_test.png", output_dir());
+    write_png(path, pixels, w * 4, 0, 0, w, h, arena);
+    printf("sidebar render: %u quads, %s\n", n, path);
     renderer.shutdown();
 }
 
@@ -661,11 +1036,15 @@ int main() {
     test_hud();
     test_grid();
     test_chrome();
+    test_sidebar_layout();
+    test_sidebar_chrome_hits();
+    test_sidebar_view();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CHECK(device);
     id<MTLLibrary> library = make_library(device);
     test_scale_switch(device, library);
     test_chrome_covers_grid(device, library);
+    test_sidebar_render(device, library);
     test_metal(device, library);
     printf("render_tests passed\n");
     return 0;
