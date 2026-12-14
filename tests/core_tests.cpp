@@ -1,5 +1,6 @@
 #include "core/arena.hpp"
 #include "core/edit_set.hpp"
+#include "core/er_model.hpp"
 #include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "core/text.h"
@@ -15,6 +16,7 @@
 #include "db/sqlite_session.hpp"
 #include "db/sqlite_source.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -2163,6 +2165,594 @@ static void test_catalog_mysql() {
     s.close();
 }
 
+// ---- ER diagrams ----
+
+// nullptr stands for SQL NULL.
+static bool fill_keys(TableStore& t, const char* const (*rows)[kKeysColumns], uint32_t count,
+                      LoadState state = LoadState::Done) {
+    if (!t.begin_materialized(kKeysColumns)) {
+        return false;
+    }
+    for (uint32_t c = 0; c < kKeysColumns; c++) {
+        t.set_column(c, StrView{"k", 1}, CellKind::Text, 8);
+    }
+    t.publish_schema();
+    for (uint32_t r = 0; r < count; r++) {
+        CellSlice* row = t.append_row();
+        if (row == nullptr) {
+            return false;
+        }
+        for (uint32_t c = 0; c < kKeysColumns; c++) {
+            if (rows[r][c] == nullptr) {
+                row[c] = make_cell(0, 0, CellKind::Null);
+            } else if (!put_text(t, &row[c], rows[r][c], CellKind::Text)) {
+                return false;
+            }
+        }
+    }
+    t.publish_rows();
+    t.finish(state, StrView{"", 0});
+    return true;
+}
+
+static uint32_t er_entity(const ErModel& m, const char* name) {
+    for (uint32_t i = 0; i < m.entity_count(); i++) {
+        if (eq(m.entity(i).name, name)) {
+            return i;
+        }
+    }
+    return kNoEntity;
+}
+
+static uint32_t er_relation(const ErModel& m, const char* child, const char* parent) {
+    for (uint32_t i = 0; i < m.relation_count(); i++) {
+        const ErRelation& r = m.relation(i);
+        if (eq(m.entity(r.child).name, child) && eq(m.entity(r.parent).name, parent)) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static bool er_pair_is(const ErModel& m, uint32_t relation, uint32_t index, const char* child, const char* parent) {
+    if (relation == UINT32_MAX || index >= m.relation(relation).pair_count) {
+        return false;
+    }
+    const ErPair& p = m.pair(m.relation(relation).first_pair + index);
+    return p.child_column != kNoColumn && p.parent_column != kNoColumn && eq(m.column(p.child_column).name, child) &&
+           eq(m.column(p.parent_column).name, parent);
+}
+
+// An edge may touch a box at its border but never run through it.
+static bool segment_enters(const ErSegment& s, const ErBox& b) {
+    const double x0 = b.x + 0.5;
+    const double x1 = b.x + b.w - 0.5;
+    const double y0 = b.y + 0.5;
+    const double y1 = b.y + b.h - 0.5;
+    if (s.y0 == s.y1) {
+        return s.y0 > y0 && s.y0 < y1 && std::max(s.x0, s.x1) > x0 && std::min(s.x0, s.x1) < x1;
+    }
+    if (s.x0 == s.x1) {
+        return s.x0 > x0 && s.x0 < x1 && std::max(s.y0, s.y1) > y0 && std::min(s.y0, s.y1) < y1;
+    }
+    for (int i = 0; i <= 32; i++) {
+        const double t = i / 32.0;
+        const double x = s.x0 + (s.x1 - s.x0) * t;
+        const double y = s.y0 + (s.y1 - s.y0) * t;
+        if (x > x0 && x < x1 && y > y0 && y < y1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void check_layout(const ErModel& m, const ErDiagram& d, const char* what) {
+    const int failures = g_failures;
+    CHECK(d.box_count() == m.entity_count() && d.edge_count() == m.relation_count());
+    uint32_t overlaps = 0;
+    uint32_t cuts = 0;
+    uint32_t empty = 0;
+    uint32_t outside = 0;
+    for (uint32_t i = 0; i < d.box_count(); i++) {
+        const ErBox& a = d.box(i);
+        outside += a.x < 0 || a.y < 0 || a.x + a.w > d.width() || a.y + a.h > d.height() ? 1 : 0;
+        for (uint32_t j = i + 1; j < d.box_count(); j++) {
+            const ErBox& b = d.box(j);
+            overlaps += a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h ? 1 : 0;
+        }
+    }
+    for (uint32_t i = 0; i < d.edge_count(); i++) {
+        const ErEdge& e = d.edge(i);
+        empty += e.segment_count == 0 ? 1 : 0;
+        outside += e.x0 < 0 || e.y0 < 0 || e.x1 > d.width() || e.y1 > d.height() ? 1 : 0;
+        for (uint32_t s = 0; s < e.segment_count; s++) {
+            for (uint32_t b = 0; b < d.box_count(); b++) {
+                cuts += segment_enters(d.segment(e.first_segment + s), d.box(b)) ? 1 : 0;
+            }
+        }
+    }
+    CHECK(overlaps == 0);
+    CHECK(cuts == 0);
+    CHECK(empty == 0);
+    CHECK(outside == 0);
+    if (g_failures != failures) {
+        std::fprintf(stderr, "layout %s: %u overlaps, %u cuts, %u empty edges, %u outside\n", what, overlaps, cuts,
+                     empty, outside);
+    }
+}
+
+static bool same_layout(const ErDiagram& a, const ErDiagram& b) {
+    if (a.box_count() != b.box_count() || a.edge_count() != b.edge_count() || a.width() != b.width() ||
+        a.height() != b.height()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < a.box_count(); i++) {
+        const ErBox& x = a.box(i);
+        const ErBox& y = b.box(i);
+        if (x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h || x.text_count != y.text_count) {
+            return false;
+        }
+        for (uint32_t t = 0; t < x.text_count; t++) {
+            const ErText& p = a.text(x.first_text + t);
+            const ErText& q = b.text(y.first_text + t);
+            if (p.x != q.x || p.y != q.y || p.text.ptr != q.text.ptr || p.text.len != q.text.len || p.style != q.style) {
+                return false;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < a.edge_count(); i++) {
+        const ErEdge& x = a.edge(i);
+        const ErEdge& y = b.edge(i);
+        if (x.segment_count != y.segment_count) {
+            return false;
+        }
+        for (uint32_t s = 0; s < x.segment_count; s++) {
+            const ErSegment& p = a.segment(x.first_segment + s);
+            const ErSegment& q = b.segment(y.first_segment + s);
+            if (p.x0 != q.x0 || p.y0 != q.y0 || p.x1 != q.x1 || p.y1 != q.y1) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void check_parents_left(const ErModel& m, const ErDiagram& d) {
+    uint32_t backwards = 0;
+    for (uint32_t i = 0; i < m.relation_count(); i++) {
+        const ErRelation& r = m.relation(i);
+        if (r.child != r.parent && d.box(r.parent).x + d.box(r.parent).w > d.box(r.child).x) {
+            ++backwards;
+        }
+    }
+    CHECK(backwards == 0);
+}
+
+static void test_er_model() {
+    static const char* const cat[][kCatalogColumns] = {
+        {"a", "boss", "table", "id", "integer", "1", "1"},
+        {"a", "boss", "table", "boss_id", "integer", "0", nullptr},
+        {"a", "child", "table", "id", "integer", "1", "1"},
+        {"a", "child", "table", "parent_id", "integer", "1", nullptr},
+        {"a", "comp_child", "table", "id", "integer", "1", "1"},
+        {"a", "comp_child", "table", "cy", "integer", "0", nullptr},
+        {"a", "comp_child", "table", "cx", "integer", "0", nullptr},
+        {"a", "comp_parent", "table", "x", "integer", "1", "1"},
+        {"a", "comp_parent", "table", "y", "integer", "1", "2"},
+        {"a", "lone", "table", "v", "text", "0", nullptr},
+        {"a", "one", "table", "id", "integer", "1", "1"},
+        {"a", "parent", "table", "id", "integer", "1", "1"},
+        {"a", "parent", "table", "name", "text", "0", nullptr},
+        {"a", "uses_b", "table", "id", "integer", "1", "1"},
+        {"a", "uses_b", "table", "t_id", "integer", "0", nullptr},
+        {"a", "v", "view", "id", "integer", "0", nullptr},
+        {"b", "other", "table", "id", "integer", "1", "1"},
+        {"b", "other", "table", "a_parent", "integer", "0", nullptr},
+        {"b", "target", "table", "id", "integer", "1", "1"},
+    };
+    static const char* const keys[][kKeysColumns] = {
+        {"a", "boss", "boss_fk", "1", "boss_id", "a", "boss", "id"},
+        {"a", "child", "child_fk", "1", "parent_id", "a", "parent", "id"},
+        {"a", "child", "gone_fk", "1", "parent_id", "a", "gone", "id"},
+        {"a", "comp_child", "comp_fk", "1", "cx", "a", "comp_parent", nullptr},
+        {"a", "comp_child", "comp_fk", "2", "cy", "a", "comp_parent", nullptr},
+        {"a", "one", "one_fk", "1", "ID", "a", "PARENT", "ID"},
+        {"a", "uses_b", "uses_fk", "1", "t_id", "b", "target", "id"},
+        {"b", "other", "other_fk", "1", "a_parent", "a", "parent", "id"},
+    };
+    TableStore catalog;
+    TableStore key_store;
+    CHECK(fill_catalog(catalog, cat, sizeof cat / sizeof cat[0]));
+    CHECK(fill_keys(key_store, keys, sizeof keys / sizeof keys[0]));
+    SchemaModel schema;
+    CHECK(schema.build(catalog, false));
+
+    ErModel m;
+    CHECK(m.build(schema, &key_store, sv("a"), false, true));
+    // The tables of a in catalog order, not its view, then b.target, which a key of a references.
+    CHECK(m.entity_count() == 9);
+    static const char* const order[] = {"boss", "child", "comp_child", "comp_parent", "lone",
+                                        "one",  "parent", "uses_b",   "target"};
+    for (uint32_t i = 0; i < 9 && i < m.entity_count(); i++) {
+        CHECK(eq(m.entity(i).name, order[i]));
+        CHECK(m.entity(i).external == (i == 8));
+    }
+    CHECK(m.entity_count() == 9 && eq(m.entity(8).schema, "b") && eq(m.entity(0).schema, "a"));
+    CHECK(m.relation_count() == 5 && m.dangling_count() == 1);
+    const uint32_t boss = er_relation(m, "boss", "boss");
+    const uint32_t child = er_relation(m, "child", "parent");
+    const uint32_t comp = er_relation(m, "comp_child", "comp_parent");
+    const uint32_t one = er_relation(m, "one", "parent");
+    const uint32_t uses = er_relation(m, "uses_b", "target");
+    CHECK(boss != UINT32_MAX && m.relation(boss).optional && !m.relation(boss).one_to_one);
+    CHECK(child != UINT32_MAX && !m.relation(child).optional && !m.relation(child).one_to_one);
+    CHECK(child != UINT32_MAX && eq(m.relation(child).name, "child_fk") && er_pair_is(m, child, 0, "parent_id", "id"));
+    // A NULL parent column means the parent's primary key column at that position.
+    CHECK(comp != UINT32_MAX && m.relation(comp).pair_count == 2 && m.relation(comp).optional);
+    CHECK(er_pair_is(m, comp, 0, "cx", "x") && er_pair_is(m, comp, 1, "cy", "y"));
+    // Names that differ only in case match with fold_case.
+    CHECK(one != UINT32_MAX && m.relation(one).one_to_one && !m.relation(one).optional);
+    CHECK(er_pair_is(m, one, 0, "id", "id"));
+    CHECK(uses != UINT32_MAX && m.entity(m.relation(uses).parent).external);
+    const ErEntity& kid = m.entity(er_entity(m, "child"));
+    CHECK(!m.column(kid.first_column).foreign && m.column(kid.first_column + 1).foreign);
+    const ErEntity& par = m.entity(er_entity(m, "parent"));
+    CHECK(!m.column(par.first_column).foreign && m.column(par.first_column).pk_position == 1);
+    CHECK(m.entity_of_node(find_node(schema, "v", SchemaNodeKind::View)) == kNoEntity);
+    CHECK(m.entity_of_node(find_node(schema, "parent", SchemaNodeKind::Table)) == er_entity(m, "parent"));
+    CHECK(m.entity_of_node(UINT32_MAX) == kNoEntity);
+
+    ErModel exact;
+    CHECK(exact.build(schema, &key_store, sv("a"), false, false));
+    CHECK(exact.relation_count() == 4 && exact.dangling_count() == 2 && exact.entity_count() == 9);
+    ErModel other;
+    CHECK(other.build(schema, &key_store, sv("b"), false, false));
+    CHECK(other.entity_count() == 3 && eq(other.entity(2).name, "parent") && other.entity(2).external);
+    CHECK(other.relation_count() == 1 && er_relation(other, "other", "parent") != UINT32_MAX);
+    ErModel no_keys;
+    CHECK(no_keys.build(schema, nullptr, sv("a"), false, true));
+    CHECK(no_keys.entity_count() == 8 && no_keys.relation_count() == 0);
+    // A keys read stopped or failed after some rows draws no edges rather than some of them.
+    static const LoadState cut_states[] = {LoadState::Cancelled, LoadState::Failed};
+    for (const LoadState state : cut_states) {
+        TableStore cut;
+        CHECK(fill_keys(cut, keys, sizeof keys / sizeof keys[0], state) && cut.row_count() == 8);
+        ErModel boxes_only;
+        CHECK(boxes_only.build(schema, &cut, sv("a"), false, true));
+        CHECK(boxes_only.entity_count() == 8 && boxes_only.relation_count() == 0 && boxes_only.dangling_count() == 0);
+    }
+    ErModel none;
+    CHECK(none.build(schema, &key_store, sv("missing"), false, true) && none.empty());
+
+    // Layout: the same model lays out the same way, nothing overlaps, parents sit left of their children, and the
+    // tables without keys to others come in rows under the groups.
+    ErMetrics metrics;
+    ErDiagram d1;
+    ErDiagram d2;
+    CHECK(d1.layout(m, metrics) && d2.layout(m, metrics));
+    CHECK(same_layout(d1, d2));
+    check_layout(m, d1, "model");
+    check_parents_left(m, d1);
+    double groups_bottom = 0;
+    for (uint32_t i = 0; i < d1.box_count(); i++) {
+        const StrView n = m.entity(i).name;
+        if (!eq(n, "lone") && !eq(n, "boss")) {
+            groups_bottom = std::max(groups_bottom, d1.box(i).y + d1.box(i).h);
+        }
+    }
+    CHECK(d1.box(er_entity(m, "lone")).y >= groups_bottom && d1.box(er_entity(m, "boss")).y >= groups_bottom);
+    const ErBox& target = d1.box(er_entity(m, "target"));
+    CHECK(target.text_count == 5);
+    CHECK(d1.text(target.first_text).style == ErTextStyle::ExternalSchema && eq(d1.text(target.first_text).text, "b"));
+    CHECK(eq(d1.text(target.first_text + 1).text, ".") && eq(d1.text(target.first_text + 2).text, "target"));
+    CHECK(d1.text(target.first_text + 2).style == ErTextStyle::Title);
+    CHECK(d1.text(target.first_text + 3).style == ErTextStyle::KeyColumn && eq(d1.text(target.first_text + 3).text, "id"));
+    CHECK(d1.text(target.first_text + 1).x > d1.text(target.first_text).x);
+    CHECK(d1.text(target.first_text + 2).x > d1.text(target.first_text + 1).x);
+    const ErBox& kid_box = d1.box(er_entity(m, "child"));
+    CHECK(d1.text(kid_box.first_text + 1).style == ErTextStyle::KeyColumn);
+    CHECK(d1.text(kid_box.first_text + 3).style == ErTextStyle::ForeignColumn);
+    CHECK(d1.text(kid_box.first_text + 4).style == ErTextStyle::Type && eq(d1.text(kid_box.first_text + 4).text, "integer"));
+    CHECK(d1.box_at(kid_box.x + 1, kid_box.y + 1) == er_entity(m, "child"));
+    CHECK(d1.box_at(-1, -1) == kNoBox);
+    // The self reference loops right of its box.
+    const ErEdge& loop = d1.edge(boss);
+    const ErBox& boss_box = d1.box(er_entity(m, "boss"));
+    CHECK(loop.segment_count >= 3 && loop.x0 >= boss_box.x + boss_box.w - 0.001 && loop.x1 > boss_box.x + boss_box.w);
+
+    ErDiagram empty;
+    CHECK(empty.layout(none, metrics) && empty.box_count() == 0 && empty.edge_count() == 0);
+    d1.clear();
+    CHECK(d1.box_count() == 0 && d1.box_at(0, 0) == kNoBox);
+}
+
+// Many tables with keys to earlier tables, some to later ones (cycles) and some to themselves.
+static void test_er_layout_random() {
+    constexpr uint32_t kTables = 140;
+    static char names[kTables][8];
+    static char key_names[kTables * 3][12];
+    static const char* const columns[] = {"id", "c1", "c2", "c3", "c4", "c5"};
+    static const char* cat[kTables * 6][kCatalogColumns];
+    static const char* keys[kTables * 3][kKeysColumns];
+    uint32_t cat_rows = 0;
+    uint32_t key_rows = 0;
+    uint32_t seed = 12345;
+    auto next = [&](uint32_t bound) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % bound;
+    };
+    for (uint32_t t = 0; t < kTables; t++) {
+        std::snprintf(names[t], sizeof names[t], "t%03u", t);
+        const uint32_t cols = 2 + t % 5;
+        for (uint32_t c = 0; c < cols; c++) {
+            cat[cat_rows][0] = "s";
+            cat[cat_rows][1] = names[t];
+            cat[cat_rows][2] = "table";
+            cat[cat_rows][3] = columns[c];
+            cat[cat_rows][4] = c == 0 ? "integer" : "bigint";
+            cat[cat_rows][5] = c == 0 ? "1" : (c % 2 == 0 ? "1" : "0");
+            cat[cat_rows][6] = c == 0 ? "1" : nullptr;
+            ++cat_rows;
+        }
+    }
+    for (uint32_t t = 0; t < kTables; t++) {
+        // A tenth of the tables have no keys at all.
+        if (t % 10 == 7) {
+            continue;
+        }
+        const uint32_t count = next(3) + (t > 0 ? 1 : 0);
+        const uint32_t cols = 2 + t % 5;
+        for (uint32_t k = 0; k < count && key_rows < kTables * 3; k++) {
+            uint32_t parent = 0;
+            const uint32_t pick = next(20);
+            if (pick == 0) {
+                parent = t;
+            } else if (pick == 1) {
+                parent = next(kTables);
+            } else {
+                parent = t > 0 ? next(t) : 0;
+            }
+            if (parent % 10 == 7) {
+                parent = t;
+            }
+            std::snprintf(key_names[key_rows], sizeof key_names[key_rows], "f%03u_%u", t, k);
+            keys[key_rows][0] = "s";
+            keys[key_rows][1] = names[t];
+            keys[key_rows][2] = key_names[key_rows];
+            keys[key_rows][3] = "1";
+            keys[key_rows][4] = columns[1 + next(cols - 1)];
+            keys[key_rows][5] = "s";
+            keys[key_rows][6] = names[parent];
+            keys[key_rows][7] = "id";
+            ++key_rows;
+        }
+    }
+    TableStore catalog;
+    TableStore key_store;
+    CHECK(fill_catalog(catalog, cat, cat_rows) && fill_keys(key_store, keys, key_rows));
+    SchemaModel schema;
+    CHECK(schema.build(catalog, false));
+    ErModel m;
+    CHECK(m.build(schema, &key_store, sv("s"), false, false));
+    CHECK(m.entity_count() == kTables && m.relation_count() == key_rows && m.dangling_count() == 0);
+    ErMetrics metrics;
+    ErDiagram d1;
+    ErDiagram d2;
+    CHECK(d1.layout(m, metrics) && d2.layout(m, metrics));
+    CHECK(same_layout(d1, d2));
+    check_layout(m, d1, "random");
+    // A wider font lays out without overlaps too.
+    metrics.char_w = 9.0;
+    metrics.row_h = 24;
+    CHECK(d2.layout(m, metrics));
+    check_layout(m, d2, "random, wide font");
+}
+
+static bool run_both(TableStore* catalog, TableStore* keys, SqlDialect dialect, auto& session) {
+    const char* catalog_query = catalog_sql(dialect);
+    const char* keys_query = keys_sql(dialect);
+    bool ok = session_run(session, catalog_query, catalog, 30000) && catalog->load_state() == LoadState::Done;
+    if (!ok && dialect == SqlDialect::Sqlite) {
+        ok = session_run(session, catalog_tables_only_sql(), catalog, 30000) &&
+             catalog->load_state() == LoadState::Done;
+    }
+    const bool keys_ok = session_run(session, keys_query, keys, 30000) && keys->load_state() == LoadState::Done;
+    if (!keys_ok) {
+        std::fprintf(stderr, "keys: %.*s\n", static_cast<int>(keys->status_message().len), keys->status_message().ptr);
+    }
+    return ok && keys_ok;
+}
+
+static void test_er_sqlite() {
+    const char* tmp = std::getenv("TMPDIR");
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/rova_er_test_%d.db", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp",
+                  static_cast<int>(getpid()));
+    unlink(path);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    exec_ok(db, "CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT)");
+    exec_ok(db, "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES Parent(ID))");
+    exec_ok(db, "CREATE TABLE boss (id INTEGER PRIMARY KEY, boss_id INTEGER REFERENCES boss)");
+    exec_ok(db, "CREATE TABLE comp_parent (x INTEGER, y INTEGER, PRIMARY KEY (x, y))");
+    exec_ok(db, "CREATE TABLE comp_child (id INTEGER PRIMARY KEY, cy INTEGER, cx INTEGER, "
+                "CONSTRAINT comp_fk FOREIGN KEY (cx, cy) REFERENCES comp_parent)");
+    exec_ok(db, "CREATE TABLE dangling (id INTEGER PRIMARY KEY, gone_id INTEGER REFERENCES gone(id))");
+    exec_ok(db, "CREATE TABLE dropped (z INTEGER)");
+    exec_ok(db, "CREATE VIEW broken AS SELECT z FROM dropped");
+    exec_ok(db, "DROP TABLE dropped");
+    CHECK(sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 0, nullptr) == SQLITE_OK);
+    exec_ok(db, "PRAGMA writable_schema = ON");
+    exec_ok(db, "INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) "
+                "VALUES ('table', 'vt', 'vt', 0, 'CREATE VIRTUAL TABLE vt USING nosuchmod(a)')");
+    sqlite3_close(db);
+
+    SqliteSession s;
+    CHECK(s.open(path));
+    TableStore catalog;
+    TableStore keys;
+    // The broken view and the unknown module fail the catalog, so it loads without their columns; the keys load.
+    CHECK(run_both(&catalog, &keys, SqlDialect::Sqlite, s));
+    SchemaModel schema;
+    CHECK(schema.build(catalog, true));
+    ErModel m;
+    CHECK(m.build(schema, &keys, sv(""), true, true));
+    CHECK(m.dangling_count() == 1);
+    const uint32_t child = er_relation(m, "child", "parent");
+    const uint32_t boss = er_relation(m, "boss", "boss");
+    const uint32_t comp = er_relation(m, "comp_child", "comp_parent");
+    CHECK(m.relation_count() == 3 && child != UINT32_MAX && boss != UINT32_MAX && comp != UINT32_MAX);
+    CHECK(er_pair_is(m, child, 0, "parent_id", "id") && !m.relation(child).optional);
+    CHECK(er_pair_is(m, boss, 0, "boss_id", "id"));
+    CHECK(er_pair_is(m, comp, 0, "cx", "x") && er_pair_is(m, comp, 1, "cy", "y"));
+    ErDiagram d;
+    CHECK(d.layout(m, ErMetrics{}));
+    check_layout(m, d, "sqlite");
+    check_parents_left(m, d);
+    d.clear();
+    m.clear();
+    schema.clear();
+    s.close();
+    unlink(path);
+}
+
+static void test_er_pg() {
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (!PgSession::available() || conninfo == nullptr || *conninfo == '\0') {
+        std::printf("pg er: skipped\n");
+        return;
+    }
+    char a[64];
+    char b[64];
+    std::snprintf(a, sizeof a, "rova_er_%d_a", static_cast<int>(getpid()));
+    std::snprintf(b, sizeof b, "rova_er_%d_b", static_cast<int>(getpid()));
+    char sql[1024];
+    PgSession s;
+    TableStore store;
+    CHECK(s.open(conninfo));
+    auto run = [&](const char* format) {
+        std::snprintf(sql, sizeof sql, format, a, a, a);
+        return session_run(s, sql, &store) && store.load_state() == LoadState::Done;
+    };
+    CHECK(run("DROP SCHEMA IF EXISTS %s CASCADE"));
+    std::snprintf(sql, sizeof sql, "DROP SCHEMA IF EXISTS %s CASCADE", b);
+    CHECK(session_run(s, sql, &store));
+    CHECK(run("CREATE SCHEMA %s"));
+    std::snprintf(sql, sizeof sql, "CREATE SCHEMA %s", b);
+    CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+    CHECK(run("CREATE TABLE %s.parent (id int PRIMARY KEY, name text)"));
+    CHECK(run("CREATE TABLE %s.child (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES %s.parent(id))"));
+    CHECK(run("CREATE TABLE %s.boss (id int PRIMARY KEY, boss_id int REFERENCES %s.boss(id))"));
+    CHECK(run("CREATE TABLE %s.comp_parent (x int, y int, PRIMARY KEY (x, y))"));
+    CHECK(run("CREATE TABLE %s.comp_child (id int PRIMARY KEY, cy int, cx int, CONSTRAINT comp_fk "
+              "FOREIGN KEY (cx, cy) REFERENCES %s.comp_parent (x, y))"));
+    CHECK(run("CREATE TABLE %s.part (id int, at date, parent_id int REFERENCES %s.parent(id), "
+              "PRIMARY KEY (id, at)) PARTITION BY RANGE (at)"));
+    CHECK(run("CREATE TABLE %s.part_2026 PARTITION OF %s.part FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"));
+    CHECK(run("CREATE TABLE %s.refs_part (id int PRIMARY KEY, pid int, pat date, "
+              "FOREIGN KEY (pid, pat) REFERENCES %s.part (id, at))"));
+    std::snprintf(sql, sizeof sql, "CREATE TABLE %s.other (id int PRIMARY KEY, a_parent int REFERENCES %s.parent(id))",
+                  b, a);
+    CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+
+    TableStore catalog;
+    TableStore keys;
+    CHECK(run_both(&catalog, &keys, SqlDialect::Postgres, s));
+    SchemaModel schema;
+    CHECK(schema.build(catalog, false));
+    ErModel m;
+    CHECK(m.build(schema, &keys, StrView{a, static_cast<uint32_t>(std::strlen(a))}, false, false));
+    // The partition is no table of its own, and a key referencing a partitioned table counts once.
+    CHECK(m.entity_count() == 7 && er_entity(m, "part_2026") == kNoEntity && m.dangling_count() == 0);
+    CHECK(m.relation_count() == 5);
+    const uint32_t comp = er_relation(m, "comp_child", "comp_parent");
+    CHECK(er_pair_is(m, comp, 0, "cx", "x") && er_pair_is(m, comp, 1, "cy", "y"));
+    CHECK(er_relation(m, "boss", "boss") != UINT32_MAX && er_relation(m, "part", "parent") != UINT32_MAX);
+    const uint32_t refs = er_relation(m, "refs_part", "part");
+    CHECK(er_pair_is(m, refs, 0, "pid", "id") && er_pair_is(m, refs, 1, "pat", "at"));
+    const uint32_t child = er_relation(m, "child", "parent");
+    CHECK(child != UINT32_MAX && !m.relation(child).optional && eq(m.relation(child).name, "child_parent_id_fkey"));
+    ErModel other;
+    CHECK(other.build(schema, &keys, StrView{b, static_cast<uint32_t>(std::strlen(b))}, false, false));
+    CHECK(other.entity_count() == 2 && other.relation_count() == 1 && other.entity(1).external);
+    CHECK(eq(other.entity(1).schema, a) && eq(other.entity(1).name, "parent"));
+    ErDiagram d;
+    CHECK(d.layout(m, ErMetrics{}));
+    check_layout(m, d, "pg");
+    check_parents_left(m, d);
+    d.clear();
+    m.clear();
+    other.clear();
+    schema.clear();
+    std::snprintf(sql, sizeof sql, "DROP SCHEMA %s CASCADE", b);
+    CHECK(session_run(s, sql, &store) && store.load_state() == LoadState::Done);
+    CHECK(run("DROP SCHEMA %s CASCADE"));
+    s.close();
+}
+
+static void test_er_mysql() {
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!MysqlSession::available() || url == nullptr || *url == '\0') {
+        std::printf("mysql er: skipped\n");
+        return;
+    }
+    char a[64];
+    char b[64];
+    std::snprintf(a, sizeof a, "rova_er_%d_a", static_cast<int>(getpid()));
+    std::snprintf(b, sizeof b, "rova_er_%d_b", static_cast<int>(getpid()));
+    char sql[1024];
+    MysqlSession s;
+    TableStore store;
+    CHECK(s.open(url));
+    auto run = [&](const char* format) {
+        std::snprintf(sql, sizeof sql, format, a, a, a);
+        return session_run(s, sql, &store) && store.load_state() == LoadState::Done;
+    };
+    auto run_b = [&](const char* format) {
+        std::snprintf(sql, sizeof sql, format, b, a);
+        return session_run(s, sql, &store) && store.load_state() == LoadState::Done;
+    };
+    CHECK(run("DROP DATABASE IF EXISTS %s"));
+    CHECK(run_b("DROP DATABASE IF EXISTS %s"));
+    CHECK(run("CREATE DATABASE %s"));
+    CHECK(run_b("CREATE DATABASE %s"));
+    CHECK(run("CREATE TABLE %s.parent (id int PRIMARY KEY, name text)"));
+    CHECK(run("CREATE TABLE %s.child (id int PRIMARY KEY, parent_id int NOT NULL, "
+              "FOREIGN KEY (parent_id) REFERENCES %s.parent(id))"));
+    CHECK(run("CREATE TABLE %s.boss (id int PRIMARY KEY, boss_id int, FOREIGN KEY (boss_id) REFERENCES %s.boss(id))"));
+    CHECK(run("CREATE TABLE %s.comp_parent (x int, y int, PRIMARY KEY (x, y))"));
+    CHECK(run("CREATE TABLE %s.comp_child (id int PRIMARY KEY, cy int, cx int, CONSTRAINT comp_fk "
+              "FOREIGN KEY (cx, cy) REFERENCES %s.comp_parent (x, y))"));
+    CHECK(run_b("CREATE TABLE %s.other (id int PRIMARY KEY, a_parent int, FOREIGN KEY (a_parent) REFERENCES %s.parent(id))"));
+
+    TableStore catalog;
+    TableStore keys;
+    CHECK(run_both(&catalog, &keys, SqlDialect::Mysql, s));
+    SchemaModel schema;
+    CHECK(schema.build(catalog, false));
+    ErModel m;
+    CHECK(m.build(schema, &keys, StrView{a, static_cast<uint32_t>(std::strlen(a))}, false, true));
+    CHECK(m.entity_count() == 5 && m.relation_count() == 3 && m.dangling_count() == 0);
+    const uint32_t comp = er_relation(m, "comp_child", "comp_parent");
+    CHECK(er_pair_is(m, comp, 0, "cx", "x") && er_pair_is(m, comp, 1, "cy", "y"));
+    const uint32_t child = er_relation(m, "child", "parent");
+    CHECK(child != UINT32_MAX && !m.relation(child).optional && er_relation(m, "boss", "boss") != UINT32_MAX);
+    ErModel other;
+    CHECK(other.build(schema, &keys, StrView{b, static_cast<uint32_t>(std::strlen(b))}, false, true));
+    CHECK(other.entity_count() == 2 && other.relation_count() == 1 && other.entity(1).external);
+    ErDiagram d;
+    CHECK(d.layout(m, ErMetrics{}));
+    check_layout(m, d, "mysql");
+    check_parents_left(m, d);
+    d.clear();
+    m.clear();
+    other.clear();
+    schema.clear();
+    CHECK(run_b("DROP DATABASE %s"));
+    CHECK(run("DROP DATABASE %s"));
+    s.close();
+}
+
 // ---- applying cell edits ----
 
 struct ResultCols {
@@ -2894,6 +3484,11 @@ int main() {
     test_catalog_sqlite();
     test_catalog_pg();
     test_catalog_mysql();
+    test_er_model();
+    test_er_layout_random();
+    test_er_sqlite();
+    test_er_pg();
+    test_er_mysql();
     test_row_format();
     test_edit_set();
     test_edit_sql();

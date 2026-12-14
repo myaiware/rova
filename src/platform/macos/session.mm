@@ -138,6 +138,9 @@ void Session::apply_viewports() {
     table.top_inset_pt = kTableBarHeightPt;
     for (uint32_t i = 0; i < kTabCount; i++) {
         tabs_[i].grid.set_viewport(i < kFirstQueryTab ? plain : is_table_tab(i) ? table : split);
+        if (is_diagram_tab(i)) {
+            query(i).er_view.set_viewport(plain);
+        }
     }
     sidebar_view_.set_viewport(GridViewport{plain_layout.sidebar.w, plain_layout.sidebar.h,
                                             chrome_view_.viewport().scale, 0, 0, 0});
@@ -171,7 +174,11 @@ uint32_t Session::tab_at(uint32_t position) const {
 }
 
 bool Session::shows_grid() const {
-    return !is_query_tab(active_) || placeholder_len_ == 0;
+    return !is_query_tab(active_) || (placeholder_len_ == 0 && !query(active_).diagram);
+}
+
+bool Session::shows_diagram() const {
+    return is_diagram_tab(active_) && placeholder_len_ == 0 && query(active_).er_view.diagram() != nullptr;
 }
 
 void Session::set_char_width_all(float advance_pt) {
@@ -179,6 +186,18 @@ void Session::set_char_width_all(float advance_pt) {
         t.grid.set_char_width(advance_pt);
     }
     sidebar_view_.set_char_width(advance_pt);
+    if (advance_pt == char_w_pt_) {
+        return;
+    }
+    char_w_pt_ = advance_pt;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        const uint32_t index = query_order_[i];
+        QueryTab& q = query(index);
+        if (q.diagram && q.stage == DiagramStage::Ready && q.er_view.diagram() != nullptr) {
+            keep_diagram_selection(q);
+            build_diagram(index);
+        }
+    }
 }
 
 bool Session::load_current() {
@@ -398,6 +417,9 @@ int32_t Session::open_query_tab() {
     q.note[0] = 0;
     q.table = false;
     q.rerun = false;
+    q.diagram = false;
+    q.stage = DiagramStage::None;
+    q.er_selected = kNoBox;
     Tab& t = tabs_[index];
     t.grid.attach(nullptr);
     t.present = true;
@@ -486,6 +508,16 @@ bool Session::close_tab(uint32_t index) {
     q.applying = false;
     q.target_checked = false;
     q.updated = 0;
+    clear_diagram(q);
+    q.er_diagram.release();
+    q.er_model.release();
+    q.objects.release();
+    q.keys.release();
+    q.diagram = false;
+    q.objects_retried = false;
+    q.stage = DiagramStage::None;
+    q.er_kept_schema[0] = 0;
+    q.er_kept_object[0] = 0;
     Tab& t = tabs_[index];
     t.grid.set_edits(nullptr);
     t.grid.attach(nullptr);
@@ -728,7 +760,8 @@ bool Session::rows_loading() const {
         return true;
     }
     for (uint32_t i = 0; i < query_count_; i++) {
-        if (query_running(query_order_[i])) {
+        const QueryTab& q = query(query_order_[i]);
+        if (query_running(query_order_[i]) || (q.diagram && q.stage != DiagramStage::Ready)) {
             return true;
         }
     }
@@ -763,6 +796,9 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
         } else if (i >= kFirstQueryTab) {
             if (tabs_[i].present && query(i).table) {
                 b.str(query(i).object);
+            } else if (tabs_[i].present && query(i).diagram) {
+                b.str(query(i).schema[0] ? query(i).schema : query(i).label);
+                b.str(" diagram");
             } else if (tabs_[i].present) {
                 b.str("Query ");
                 b.u64(query(i).number);
@@ -794,6 +830,58 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
         if (kind_ == DbKind::None) {
             s.str(" \xC2\xB7 \xE2\x8C\x98N new connection");
         }
+    } else if (is_diagram_tab(active_)) {
+        const QueryTab& q = query(active_);
+        s.str(q.label);
+        if (q.schema[0]) {
+            s.str(" \xE2\x80\xBA ");
+            s.str(q.schema);
+        }
+        Buf p{out->placeholder, kPlaceholderCap, 0};
+        const LoadState objects = q.objects.load_state();
+        if (q.stage == DiagramStage::Objects || q.stage == DiagramStage::Keys) {
+            s.str(kSep);
+            s.str(q.stage == DiagramStage::Keys ? "reading keys\xE2\x80\xA6 " : "reading tables\xE2\x80\xA6 ");
+            s.seconds(now_ns - q.started_ns, 1);
+            p.str("Reading the tables and keys\xE2\x80\xA6  \xE2\x8C\x98. stops it");
+        } else if (q.er_view.diagram() == nullptr) {
+            StrView why = first_line(q.objects.status_message());
+            if (objects == LoadState::Cancelled) {
+                why = {"Stopped", 7};
+            } else if (q.note[0]) {
+                why = {q.note, static_cast<uint32_t>(strlen(q.note))};
+            } else if (why.len == 0) {
+                why = {"Could not read the tables", 25};
+            }
+            s.str(kSep);
+            s.view(why);
+            p.view(why);
+        } else {
+            const uint32_t tables = q.er_model.entity_count();
+            const uint32_t keys = q.er_model.relation_count();
+            s.str(kSep);
+            s.u64(tables);
+            s.str(tables == 1 ? " table" : " tables");
+            s.str(kSep);
+            s.u64(keys);
+            s.str(keys == 1 ? " key" : " keys");
+            if (q.er_model.dangling_count() > 0) {
+                s.str(kSep);
+                s.u64(q.er_model.dangling_count());
+                s.str(" to missing tables");
+            }
+            if (q.note[0]) {
+                s.str(kSep);
+                s.str(q.note);
+            }
+            s.str(kSep);
+            s.seconds(q.finished_ns - q.started_ns, 2);
+            if (tables == 0) {
+                p.str(q.schema[0] ? "No tables in " : "No tables");
+                p.str(q.schema);
+            }
+        }
+        out->placeholder_len = p.len;
     } else if (is_query_tab(active_)) {
         const QueryTab& q = query(active_);
         const TableStore& store = tabs_[active_].store;
@@ -959,9 +1047,18 @@ bool Session::refresh() {
             q.finished_ns = now;
             q.note[0] = 0;
         }
+        if (q.diagram && q.finished_ns != 0 && !q.rerun &&
+            (q.stage == DiagramStage::Objects || q.stage == DiagramStage::Keys)) {
+            advance_diagram(index);
+            changed = true;
+        }
         if (q.rerun && !query_running(index)) {
             q.rerun = false;
-            run_table(index);
+            if (q.diagram) {
+                start_diagram(index);
+            } else {
+                run_table(index);
+            }
             changed = true;
         }
     }
@@ -1119,21 +1216,39 @@ void Session::select_shown_table() {
     }
 }
 
+StrView Session::home_schema(char* decoded, uint32_t cap) const {
+    if (kind_ == DbKind::Postgres) {
+        return {"public", 6};
+    }
+    MysqlUrl url{};
+    const char* why = nullptr;
+    if (kind_ == DbKind::Mysql &&
+        parse_mysql_url(StrView{server_url_, static_cast<uint32_t>(strlen(server_url_))}, decoded, cap, &url, &why) &&
+        url.database != nullptr) {
+        return {url.database, static_cast<uint32_t>(strlen(url.database))};
+    }
+    return {nullptr, 0};
+}
+
+uint32_t Session::home_schema_node() const {
+    char decoded[kServerUrlCap];
+    const StrView home = home_schema(decoded, sizeof(decoded));
+    uint32_t first = kNoNode;
+    uint32_t found = kNoNode;
+    for (uint32_t i = 0; i < schema_.node_count() && found == kNoNode; i += schema_.node(i).subtree) {
+        if (schema_.node(i).kind == SchemaNodeKind::Schema) {
+            first = first == kNoNode ? i : first;
+            found = home.len > 0 && same_text(schema_.node(i).label, home) ? i : kNoNode;
+        }
+    }
+    memset_s(decoded, sizeof(decoded), 0, sizeof(decoded));
+    return found != kNoNode ? found : first;
+}
+
 // Opens the groups of the database the connection names, where the user most likely starts.
 void Session::open_home_schema() {
     char decoded[kServerUrlCap];
-    StrView home = {nullptr, 0};
-    if (kind_ == DbKind::Mysql) {
-        MysqlUrl url{};
-        const char* why = nullptr;
-        if (parse_mysql_url(StrView{server_url_, static_cast<uint32_t>(strlen(server_url_))}, decoded, sizeof(decoded),
-                            &url, &why) &&
-            url.database != nullptr) {
-            home = StrView{url.database, static_cast<uint32_t>(strlen(url.database))};
-        }
-    } else if (kind_ == DbKind::Postgres) {
-        home = StrView{"public", 6};
-    }
+    const StrView home = home_schema(decoded, sizeof(decoded));
     for (uint32_t i = 0; home.len > 0 && i < schema_.node_count(); i += schema_.node(i).subtree) {
         const SchemaNode& node = schema_.node(i);
         if (node.kind == SchemaNodeKind::Schema && node.label.len == home.len &&
@@ -1776,13 +1891,288 @@ bool Session::select_kept_object() {
     if (found == kNoNode) {
         return false;
     }
-    for (uint32_t above = 0; above < found; above++) {
-        if (above + schema_.node(above).subtree > found && !schema_.expanded(above)) {
+    reveal_object(found);
+    return true;
+}
+
+void Session::reveal_object(uint32_t node) {
+    bool opened = false;
+    for (uint32_t above = 0; above < node; above++) {
+        if (above + schema_.node(above).subtree > node && !schema_.expanded(above)) {
             schema_.set_expanded(above, true);
+            opened = true;
         }
     }
-    sidebar_select(found);
+    if (opened) {
+        sync_sidebar();
+    }
+    sidebar_select(node);
+}
+
+uint32_t Session::find_object(StrView schema, StrView name) const {
+    for (uint32_t i = 0; i < schema_.node_count(); i++) {
+        if (schema_.object_of(i) == i && same_text(schema_.node(i).label, name) &&
+            same_text(schema_.schema_of(i), schema)) {
+            return i;
+        }
+    }
+    return kNoNode;
+}
+
+int32_t Session::open_diagram_tab(uint32_t node) {
+    if (kind_ == DbKind::None) {
+        snprintf(error_, sizeof(error_), "Open a connection first");
+        return -1;
+    }
+    const bool known = node < schema_.node_count();
+    char decoded[kServerUrlCap];
+    StrView schema = {"", 0};
+    if (kind_ != DbKind::Sqlite) {
+        uint32_t at = known ? node : home_schema_node();
+        while (at != kNoNode && schema_.node(at).kind != SchemaNodeKind::Schema) {
+            at = schema_.node(at).parent;
+        }
+        // Before the sidebar loaded, the home schema still has a name.
+        schema = at != kNoNode ? schema_.node(at).label : home_schema(decoded, sizeof(decoded));
+    }
+    const uint32_t object = known ? schema_.object_of(node) : kNoNode;
+    const bool table = object != kNoNode && schema_.node(object).kind == SchemaNodeKind::Table;
+    const int32_t opened = open_diagram(schema, table ? schema_.node(object).label : StrView{"", 0});
+    memset_s(decoded, sizeof(decoded), 0, sizeof(decoded));
+    return opened;
+}
+
+int32_t Session::open_diagram(StrView schema, StrView table) {
+    if (kind_ == DbKind::None) {
+        snprintf(error_, sizeof(error_), "Open a connection first");
+        return -1;
+    }
+    if (kind_ == DbKind::Sqlite) {
+        schema = {"", 0};
+    } else if (schema.len == 0) {
+        snprintf(error_, sizeof(error_), "There is no schema to draw");
+        return -1;
+    }
+    if (schema.len >= sizeof(QueryTab::schema) || table.len >= sizeof(QueryTab::er_kept_object)) {
+        snprintf(error_, sizeof(error_), "The name is too long to query");
+        return -1;
+    }
+    for (uint32_t i = 0; i < query_count_; i++) {
+        const uint32_t index = query_order_[i];
+        QueryTab& q = query(index);
+        if (!q.diagram || !same_connection(q) ||
+            !same_text(StrView{q.schema, static_cast<uint32_t>(strlen(q.schema))}, schema)) {
+            continue;
+        }
+        select_tab(index);
+        if (table.len > 0 && q.stage != DiagramStage::Ready) {
+            copy_utf8(q.er_kept_schema, sizeof(q.er_kept_schema), schema.ptr, schema.len);
+            copy_utf8(q.er_kept_object, sizeof(q.er_kept_object), table.ptr, table.len);
+        }
+        for (uint32_t e = 0; table.len > 0 && e < q.er_model.entity_count(); e++) {
+            if (!q.er_model.entity(e).external && same_text(q.er_model.entity(e).name, table)) {
+                q.er_selected = e;
+                q.er_view.scroll_to_box(e);
+                break;
+            }
+        }
+        return static_cast<int32_t>(index);
+    }
+    const int32_t opened = open_query_tab();
+    if (opened < 0) {
+        return -1;
+    }
+    QueryTab& q = query(static_cast<uint32_t>(opened));
+    q.diagram = true;
+    copy_utf8(q.schema, sizeof(q.schema), schema.ptr, schema.len);
+    copy_utf8(q.er_kept_schema, sizeof(q.er_kept_schema), schema.ptr, table.len > 0 ? schema.len : 0);
+    copy_utf8(q.er_kept_object, sizeof(q.er_kept_object), table.ptr, table.len);
+    q.er_view.scroll_to(0, 0);
+    apply_viewports();
+    start_diagram(static_cast<uint32_t>(opened));
+    return opened;
+}
+
+const ErModel* Session::diagram_model(uint32_t index) const {
+    return is_diagram_tab(index) && query(index).er_view.diagram() != nullptr ? &query(index).er_model : nullptr;
+}
+
+void Session::clear_diagram(QueryTab& q) {
+    q.er_view.set_diagram(nullptr);
+    q.er_diagram.clear();
+    q.er_model.clear();
+    q.er_schema.clear();
+    q.er_selected = kNoBox;
+}
+
+void Session::keep_diagram_selection(QueryTab& q) {
+    if (q.er_selected >= q.er_model.entity_count()) {
+        return;
+    }
+    const ErEntity& entity = q.er_model.entity(q.er_selected);
+    copy_utf8(q.er_kept_schema, sizeof(q.er_kept_schema), entity.schema.ptr, entity.schema.len);
+    copy_utf8(q.er_kept_object, sizeof(q.er_kept_object), entity.name.ptr, entity.name.len);
+}
+
+bool Session::start_diagram(uint32_t index) {
+    QueryTab& q = query(index);
+    clear_diagram(q);
+    // Keys of an earlier read must not meet the tables of this one if the keys never load.
+    q.keys.reset();
+    q.stage = DiagramStage::Objects;
+    q.objects_retried = false;
+    q.ran = true;
+    q.started_ns = monotonic_ns();
+    q.note[0] = 0;
+    tabs_[index].grid.mark_dirty();
+    if (!run_diagram_step(index, catalog_sql(query_dialect(index)), &q.objects)) {
+        q.stage = DiagramStage::Ready;
+        return false;
+    }
     return true;
+}
+
+bool Session::run_diagram_step(uint32_t index, const char* sql, TableStore* store) {
+    QueryTab& q = query(index);
+    const StrView text = {sql, static_cast<uint32_t>(strlen(sql))};
+    bool ok = false;
+    StrView why = {nullptr, 0};
+    if (q.kind == DbKind::Sqlite) {
+        ok = q.sqlite.run_async(text, store);
+        why = q.sqlite.error();
+    } else if (q.kind == DbKind::Postgres) {
+        ok = q.pg.run_async(text, store);
+        why = q.pg.error();
+    } else if (q.kind == DbKind::Mysql) {
+        ok = q.mysql.run_async(text, store);
+        why = q.mysql.error();
+    }
+    if (!ok) {
+        copy_utf8(q.note, sizeof(q.note), why.ptr ? why.ptr : "Could not read the diagram", why.ptr ? why.len : 26);
+        q.finished_ns = monotonic_ns();
+        return false;
+    }
+    q.finished_ns = 0;
+    return true;
+}
+
+void Session::advance_diagram(uint32_t index) {
+    QueryTab& q = query(index);
+    if (q.stage == DiagramStage::Objects) {
+        if (q.objects.load_state() == LoadState::Failed && q.kind == DbKind::Sqlite && !q.objects_retried) {
+            q.objects_retried = true;
+            if (run_diagram_step(index, catalog_tables_only_sql(), &q.objects)) {
+                return;
+            }
+        }
+        if (q.objects.load_state() != LoadState::Done) {
+            q.stage = DiagramStage::Ready;
+            return;
+        }
+        q.stage = DiagramStage::Keys;
+        if (run_diagram_step(index, keys_sql(query_dialect(index)), &q.keys)) {
+            return;
+        }
+    }
+    q.stage = DiagramStage::Ready;
+    build_diagram(index);
+}
+
+void Session::build_diagram(uint32_t index) {
+    QueryTab& q = query(index);
+    clear_diagram(q);
+    const bool flat = q.kind == DbKind::Sqlite;
+    if (!q.er_schema.build(q.objects, flat)) {
+        set_query_note(index, "Could not read the tables");
+        return;
+    }
+    const LoadState keys = q.keys.load_state();
+    if (keys == LoadState::Failed || keys == LoadState::Cancelled) {
+        Buf b{q.note, sizeof(q.note), 0};
+        b.str("keys not read, ");
+        b.view(keys == LoadState::Cancelled ? StrView{"stopped", 7} : first_line(q.keys.status_message()));
+    }
+    const StrView schema = {q.schema, static_cast<uint32_t>(strlen(q.schema))};
+    if (!q.er_model.build(q.er_schema, &q.keys, schema, flat, q.kind != DbKind::Postgres) ||
+        !q.er_diagram.layout(q.er_model, er_metrics(char_w_pt_ > 0 ? char_w_pt_ : 7.2f))) {
+        clear_diagram(q);
+        set_query_note(index, "Could not lay out the diagram");
+        return;
+    }
+    q.er_view.set_diagram(&q.er_diagram);
+    const StrView kept_schema = {q.er_kept_schema, static_cast<uint32_t>(strlen(q.er_kept_schema))};
+    const StrView kept_object = {q.er_kept_object, static_cast<uint32_t>(strlen(q.er_kept_object))};
+    for (uint32_t e = 0; kept_object.len > 0 && e < q.er_model.entity_count(); e++) {
+        const ErEntity& entity = q.er_model.entity(e);
+        if (same_text(entity.name, kept_object) && same_text(entity.schema, kept_schema)) {
+            q.er_selected = e;
+            q.er_view.scroll_to_box(e);
+            break;
+        }
+    }
+    q.er_kept_schema[0] = 0;
+    q.er_kept_object[0] = 0;
+    tabs_[index].grid.mark_dirty();
+}
+
+bool Session::reload_diagram(uint32_t index) {
+    if (!is_diagram_tab(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    keep_diagram_selection(q);
+    if (running_of(q)) {
+        stop_query(index);
+        q.rerun = true;
+        return true;
+    }
+    return start_diagram(index);
+}
+
+uint32_t Session::diagram_selection(uint32_t index) const {
+    return is_diagram_tab(index) ? query(index).er_selected : kNoBox;
+}
+
+void Session::select_diagram_box(uint32_t index, uint32_t box) {
+    if (!is_diagram_tab(index)) {
+        return;
+    }
+    QueryTab& q = query(index);
+    q.er_selected = box < q.er_model.entity_count() ? box : kNoBox;
+    tabs_[index].grid.mark_dirty();
+    if (q.er_selected == kNoBox || !same_connection(q)) {
+        return;
+    }
+    const ErEntity& entity = q.er_model.entity(q.er_selected);
+    const uint32_t node = find_object(entity.schema, entity.name);
+    if (node != kNoNode) {
+        reveal_object(node);
+    }
+}
+
+bool Session::open_diagram_box(uint32_t index, uint32_t box) {
+    if (!is_diagram_tab(index) || box >= query(index).er_model.entity_count()) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    if (!same_connection(q)) {
+        set_query_note(index, "Connect to this database again to open its tables");
+        return false;
+    }
+    const ErEntity& entity = q.er_model.entity(box);
+    const uint32_t node = find_object(entity.schema, entity.name);
+    if (node == kNoNode) {
+        set_query_note(index, "Refresh Objects, then open the table again");
+        return false;
+    }
+    return open_table_tab(node) >= 0;
+}
+
+StrView Session::diagram_box_name(uint32_t index, uint32_t box) const {
+    if (!is_diagram_tab(index) || box >= query(index).er_model.entity_count()) {
+        return {nullptr, 0};
+    }
+    return query(index).er_model.entity(box).name;
 }
 
 }  // namespace rova

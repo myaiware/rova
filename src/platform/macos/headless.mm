@@ -83,6 +83,11 @@ bool prepare(const Options& options) {
     }
     session.set_window(headless_viewport(options));
     session.set_char_width_all(a.renderer.atlas().advance_pt());
+    if (options.diagram && session.open_diagram(StrView{options.diagram, static_cast<uint32_t>(strlen(options.diagram))},
+                                                StrView{nullptr, 0}) < 0) {
+        fprintf(stderr, "rova: %s\n", session.error());
+        return false;
+    }
 
     if (database) {
         uint64_t start = monotonic_ns();
@@ -168,7 +173,9 @@ int run_snapshot(const Options& options) {
         }
         App& a = app();
         Session& session = a.session;
-        session.select_tab(session.db_kind() != DbKind::None ? kDatabaseTab : kBenchmarkTab);
+        if (!options.diagram) {
+            session.select_tab(session.db_kind() != DbKind::None ? kDatabaseTab : kBenchmarkTab);
+        }
         apply_navigation(options, session);
 
         uint32_t width = static_cast<uint32_t>(std::lround(options.width * options.scale));
@@ -213,6 +220,17 @@ int run_snapshot(const Options& options) {
             fprintf(stderr, "rova: could not write %s\n", options.snapshot);
             return 1;
         }
+        if (options.diagram) {
+            const ErModel* model = session.diagram_model(session.active());
+            printf("snapshot %s %ux%u footprint %.1f MB tables %u keys %u\n", options.snapshot, width, height,
+                   process_footprint_mb(), model ? model->entity_count() : 0, model ? model->relation_count() : 0);
+            if (!model) {
+                const StrView why = session.workspace_chrome().placeholder;
+                fprintf(stderr, "rova: %.*s\n", static_cast<int>(why.len), why.ptr);
+                return 1;
+            }
+            return 0;
+        }
         TableStore& store = session.active_tab().store;
         printf("snapshot %s %ux%u footprint %.1f MB rows %llu\n", options.snapshot, width, height,
                process_footprint_mb(), static_cast<unsigned long long>(store.row_count()));
@@ -233,8 +251,11 @@ int run_bench(const Options& options) {
         }
         App& a = app();
         Session& session = a.session;
-        session.select_tab(session.db_kind() != DbKind::None ? kDatabaseTab : kBenchmarkTab);
+        if (!options.diagram) {
+            session.select_tab(session.db_kind() != DbKind::None ? kDatabaseTab : kBenchmarkTab);
+        }
         session.refresh();
+        ErView* diagram = session.shows_diagram() ? &session.diagram_view(session.active()) : nullptr;
 
         uint32_t width = static_cast<uint32_t>(std::lround(options.width * options.scale));
         uint32_t height = static_cast<uint32_t>(std::lround(options.height * options.scale));
@@ -264,7 +285,11 @@ int run_bench(const Options& options) {
         for (uint64_t i = 0; i < frames; i++) {
             @autoreleasepool {
                 double progress = frames > 1 ? static_cast<double>(i) / static_cast<double>(frames - 1) : 0.0;
-                grid.scroll_by(0, progress * grid.max_scroll_y() - grid.scroll_y());
+                if (diagram) {
+                    diagram->scroll_to(progress * diagram->max_scroll_x(), progress * diagram->max_scroll_y());
+                } else {
+                    grid.scroll_by(0, progress * grid.max_scroll_y() - grid.scroll_y());
+                }
                 session.refresh();
                 GridFrameInfo info{};
                 if (!render_grid_frame(a.renderer, session, texture, nil, width, height, false, &info)) {

@@ -2329,6 +2329,33 @@ static Step answerDiscard(NSString* message, NSString* discardTitle, NSString* b
 // A query tab creates a schema with a space in its name; the sidebar shows it, a double click runs SELECT * on its
 // table in the database tab, and the query tab drops the schema again. MySQL reopens with the new database in the
 // URL, whose groups then start open.
+// Chooses a menu item once, failing the check instead of retrying the step when it is disabled.
+static BOOL choose(NSString* menuTitle, NSString* itemTitle) {
+    expect(menuAction(menuTitle, itemTitle), [NSString stringWithFormat:@"%@ > %@ is enabled", menuTitle, itemTitle]);
+    return YES;
+}
+
+// Waits for the active diagram tab to be drawn, then checks its label, its tables and keys and the selected table.
+static Step waitDiagram(NSString* label, uint32_t tables, uint32_t keys, NSString* selected, NSString* what) {
+    return ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const uint32_t active = session.active();
+        const rova::ErModel* model = session.is_diagram_tab(active) ? session.diagram_model(active) : nullptr;
+        NSString* name = viewText(session.diagram_box_name(active, session.diagram_selection(active)));
+        const BOOL match = model && [tabLabel(active) isEqualToString:label] && model->entity_count() == tables &&
+                           model->relation_count() == keys && [name isEqualToString:selected];
+        if (!match && !ticks(model ? 20 : 200)) {
+            return NO;
+        }
+        gWait = 0;
+        say(@"diagram tab %@, %u tables, %u keys, selected %@, %@", tabLabel(active), model ? model->entity_count() : 0,
+            model ? model->relation_count() : 0, name, workspaceStatus());
+        expect(match, what);
+        return YES;
+    };
+}
+
 static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
     NSString* schema = [NSString stringWithFormat:@"rova ui %d", getpid()];
     NSString* quoted = [NSString stringWithFormat:mysql ? @"`%@`" : @"\"%@\"", schema];
@@ -2336,6 +2363,9 @@ static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
         [NSString stringWithFormat:@"CREATE %@ %@", mysql ? @"DATABASE" : @"SCHEMA", quoted],
         [NSString stringWithFormat:@"CREATE TABLE %@.people (id int PRIMARY KEY, name varchar(20) NOT NULL)", quoted],
         [NSString stringWithFormat:@"INSERT INTO %@.people VALUES (1, 'Lan'), (2, 'Minh')", quoted],
+        [NSString stringWithFormat:@"CREATE TABLE %@.orders (id int PRIMARY KEY, person int NOT NULL, "
+                                   @"FOREIGN KEY (person) REFERENCES %@.people (id))",
+                                   quoted, quoted],
     ];
     NSString* drop = [NSString stringWithFormat:@"DROP %@ %@%@", mysql ? @"DATABASE" : @"SCHEMA", quoted,
                                                 mysql ? @"" : @" CASCADE"];
@@ -2399,8 +2429,8 @@ static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
         const rova::SchemaModel& tree = rova::app().session.schema();
         const uint32_t group = tablesGroup();
         expect(schemaNode() != rova::kNoNode && tree.expanded(schemaNode()) && group != rova::kNoNode &&
-                   tree.child_count(group) == 1,
-               [NSString stringWithFormat:@"the new schema shows with one table (%@)", sidebarText()]);
+                   tree.child_count(group) == 2,
+               [NSString stringWithFormat:@"the new schema shows with two tables (%@)", sidebarText()]);
         if (mysql) {
             expect(group != rova::kNoNode && tree.expanded(group), @"the database the URL names starts with its groups open");
         }
@@ -2422,10 +2452,20 @@ static void addServerBrowse(NSString* name, BOOL mysql, NSString* url) {
         waitApplied(nil, nil, @"1:Lan,2:Mai",
                     [name stringByAppendingString:@" applies it to the table of the schema with a space"]));
     add([name stringByAppendingString:@" select"], ^BOOL {
-        rova::Session& session = rova::app().session;
         expect([workspaceStatus() containsString:@" › people"],
                [NSString stringWithFormat:@"the status names the table (%@)", workspaceStatus()]);
         shoot(mainWindow(), [NSString stringWithFormat:@"23_%@", name]);
+        return choose(@"View", @"Show ER Diagram");
+    });
+    add([name stringByAppendingString:@" diagram"],
+        waitDiagram([schema stringByAppendingString:@" diagram"], 2, 1, @"people",
+                    [name stringByAppendingString:@" draws the schema of the selected table with its key"]));
+    add([name stringByAppendingString:@" diagram closed"], ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect([workspaceStatus() containsString:[NSString stringWithFormat:@" › %@ · 2 tables · 1 key", schema]],
+               [NSString stringWithFormat:@"the status names the schema (%@)", workspaceStatus()]);
+        shoot(mainWindow(), [NSString stringWithFormat:@"24_%@_diagram", name]);
+        choose(@"File", @"Close Tab");
         session.select_tab([gVars[tabKey] unsignedIntValue]);
         ((void (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("syncWorkspace"));
         return YES;
@@ -2566,7 +2606,7 @@ static void addBrowse(void) {
         gWait = 0;
         NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
         NSArray<NSString*>* titles = [menu.itemArray valueForKey:@"title"];
-        expect([titles isEqualToArray:@[ @"Open", @"Copy Name", @"", @"Refresh Objects" ]] &&
+        expect([titles isEqualToArray:@[ @"Open", @"Copy Name", @"Show ER Diagram", @"", @"Refresh Objects" ]] &&
                    [sidebarSelection() isEqualToString:@"people"],
                [@"a right click selects the row and offers its actions: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
         NSMenuItem* item = [menu itemWithTitle:@"Open"];
@@ -2955,13 +2995,268 @@ static void addTable(void) {
     });
 }
 
-static NSString* const kPeopleRows = @"SELECT * FROM people ORDER BY id";
-
-// Chooses a menu item once, failing the check instead of retrying the step when it is disabled.
-static BOOL choose(NSString* menuTitle, NSString* itemTitle) {
-    expect(menuAction(menuTitle, itemTitle), [NSString stringWithFormat:@"%@ > %@ is enabled", menuTitle, itemTitle]);
-    return YES;
+// The box of the table named name in the active diagram, or kNoBox.
+static uint32_t diagramBox(NSString* name) {
+    rova::Session& session = rova::app().session;
+    const rova::ErModel* model = session.diagram_model(session.active());
+    for (uint32_t e = 0; model && e < model->entity_count(); e++) {
+        if ([viewText(model->entity(e).name) isEqualToString:name]) {
+            return e;
+        }
+    }
+    return rova::kNoBox;
 }
+
+// A point on the title of a box, scrolled into the pane first, in view coordinates.
+static BOOL boxPoint(uint32_t box, NSPoint* point) {
+    rova::Session& session = rova::app().session;
+    rova::ErView& view = session.diagram_view(session.active());
+    if (box == rova::kNoBox || view.diagram() == nullptr) {
+        return NO;
+    }
+    view.scroll_to_box(box);
+    session.active_grid().mark_dirty();
+    const rova::ErBox& b = view.diagram()->box(box);
+    const float x = static_cast<float>(b.x + b.w / 2 - view.scroll_x());
+    const float y = static_cast<float>(b.y + view.diagram()->metrics().header_h / 2 - view.scroll_y());
+    const rova::WorkspaceLayout layout = session.layout();
+    *point = NSMakePoint(layout.results.x + x, layout.results.y + y);
+    return view.box_at(x, y) == box;
+}
+
+static Step clickBox(NSString* name, NSInteger clicks) {
+    return ^BOOL {
+        NSPoint point;
+        if (!boxPoint(diagramBox(name), &point)) {
+            expect(NO, [NSString stringWithFormat:@"the %@ box to click", name]);
+            return YES;
+        }
+        for (NSInteger click = 1; click <= clicks; click++) {
+            [gridView() mouseDown:mouseAt(NSEventTypeLeftMouseDown, point, click)];
+            [gridView() mouseUp:mouseAt(NSEventTypeLeftMouseUp, point, click)];
+        }
+        return YES;
+    };
+}
+
+static NSString* diagramSelection(void) {
+    rova::Session& session = rova::app().session;
+    return viewText(session.diagram_box_name(session.active(), session.diagram_selection(session.active())));
+}
+
+static NSArray<NSString*>* diagramMenu(NSPoint point) {
+    NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
+    return [menu.itemArray valueForKey:@"title"] ?: @[];
+}
+
+// ER diagram tabs on a new SQLite file with foreign keys: Show ER Diagram, the mouse and keys on boxes, the menus,
+// opening a table, Reload Diagram after another connection added a table, the tab after Close Database.
+static void addDiagram(void) {
+    NSString* path = [gDir stringByAppendingPathComponent:@"diagram.db"];
+    NSString* label = @"diagram.db diagram";
+    add(@"open sqlite", ^BOOL {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        NSMutableString* sql = [@"CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+                                @"CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customer (id));"
+                                @"CREATE TABLE order_item (order_id INTEGER NOT NULL REFERENCES \"order\" (id), "
+                                @"line INTEGER NOT NULL, qty INTEGER, PRIMARY KEY (order_id, line));"
+                                @"CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);"
+                                @"CREATE VIEW recent AS SELECT * FROM \"order\";"
+                                @"CREATE TABLE t01 (id INTEGER PRIMARY KEY);" mutableCopy];
+        // A chain of keys lays out wider than the window, so the diagram scrolls.
+        for (int i = 2; i <= 30; i++) {
+            [sql appendFormat:@"CREATE TABLE t%02d (id INTEGER PRIMARY KEY, up INTEGER REFERENCES t%02d (id));", i, i - 1];
+        }
+        sqlite3* db = nullptr;
+        const BOOL created = sqlite3_open_v2(path.fileSystemRepresentation, &db,
+                                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK &&
+                             sqlite3_exec(db, sql.UTF8String, nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (!created) {
+            say(@"sqlite: %s", sqlite3_errmsg(db));
+        }
+        sqlite3_close(db);
+        expect(created, @"a SQLite file with foreign keys");
+        expect(rova::app().session.open_sqlite(path.fileSystemRepresentation, nullptr), @"the SQLite file opens");
+        ((void (*)(id, SEL))objc_msgSend)(NSApp.delegate, sel_registerName("sheetDidOpenDatabase"));
+        return YES;
+    });
+    add(@"catalog", waitCatalog(@"the sidebar reads the objects"));
+    add(@"select order", clickNode(tableNamed(@"order"), NO, 1, @"the order row"));
+    add(@"sidebar menu", ^BOOL {
+        NSPoint point;
+        expect(nodePoint(tableNamed(@"order")(), NO, &point), @"the order row is on screen");
+        NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown, point, 1)];
+        NSArray<NSString*>* titles = [menu.itemArray valueForKey:@"title"];
+        expect([titles isEqualToArray:@[ @"Open", @"Copy Name", @"Show ER Diagram", @"", @"Refresh Objects" ]],
+               [@"the sidebar menu offers the diagram: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        return choose(@"View", @"Show ER Diagram");
+    });
+    add(@"shown", waitDiagram(label, 34, 31, @"order",
+                              @"Show ER Diagram draws the tables and keys of the file with the selected table selected"));
+    add(@"diagram tab", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t active = session.active();
+        expect([workspaceStatus() hasPrefix:@"diagram.db · 34 tables · 31 keys"],
+               [NSString stringWithFormat:@"the status counts tables and keys (%@)", workspaceStatus()]);
+        expect(menuEnabled(@"Query", @"Reload Diagram") && menuEnabled(@"File", @"Close Tab") &&
+                   !menuEnabled(@"Query", @"Begin Transaction") && !menuEnabled(@"Query", @"Go to Row…"),
+               @"the menus offer Reload Diagram and Close Tab, no transaction and no Go to Row");
+        expect((!queryEditor() || queryEditor().enclosingScrollView.hidden) && filterField().hidden,
+               @"a diagram tab has no editor and no filter field");
+        expect(session.shows_diagram() && !session.shows_grid(), @"the results area shows the diagram");
+        expect([sidebarSelection() isEqualToString:@"order"] && session.sidebar_focused(),
+               @"the sidebar keeps the order table selected and the keyboard, as after opening a table");
+        [gridView() doCommandBySelector:@selector(insertTab:)];
+        expect(!session.sidebar_focused() && [diagramSelection() isEqualToString:@"order"],
+               @"Tab hands the keyboard to the diagram and keeps its selection");
+        [gridView() insertText:@"7" replacementRange:NSMakeRange(NSNotFound, 0)];
+        expect(!session.prompt_active() && session.sidebar_chrome().filter.len == 0,
+               @"a digit on the diagram opens no Go to Row prompt and filters nothing");
+        const rova::ErView& view = session.diagram_view(active);
+        const rova::ErBox& order = view.diagram()->box(diagramBox(@"order"));
+        expect(order.x >= view.scroll_x() && order.y >= view.scroll_y() &&
+                   order.x + order.w <= view.scroll_x() + view.viewport().width_pt &&
+                   order.y + order.h <= view.scroll_y() + view.viewport().height_pt,
+               @"the selected table is in view");
+        drawOffscreen();
+        shoot(mainWindow(), @"40_diagram");
+        return YES;
+    });
+    add(@"drag", ^BOOL {
+        rova::Session& session = rova::app().session;
+        rova::ErView& view = session.diagram_view(session.active());
+        view.scroll_to(0, 0);
+        const rova::WorkspaceLayout layout = session.layout();
+        const NSPoint from = NSMakePoint(layout.results.x + 600, layout.results.y + 4);
+        const NSPoint to = NSMakePoint(from.x - 300, from.y);
+        expect(view.max_scroll_x() > 300 && view.box_at(600, 4) == rova::kNoBox,
+               [NSString stringWithFormat:@"the diagram is wider than the pane (%.0f pt more)", view.max_scroll_x()]);
+        [gridView() mouseDown:mouseAt(NSEventTypeLeftMouseDown, from, 1)];
+        [gridView() mouseDragged:mouseAt(NSEventTypeLeftMouseDragged, to, 1)];
+        [gridView() mouseUp:mouseAt(NSEventTypeLeftMouseUp, to, 1)];
+        expect(view.scroll_x() == 300 && view.scroll_y() == 0,
+               [NSString stringWithFormat:@"a drag moves the diagram with the pointer (%.1f, %.1f)", view.scroll_x(),
+                                          view.scroll_y()]);
+        expect(diagramSelection().length == 0, @"a click beside the boxes selects nothing");
+        pressKey(NSRightArrowFunctionKey, 124, @selector(moveRight:));
+        return YES;
+    });
+    add(@"arrow", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const rova::ErView& view = session.diagram_view(session.active());
+        if (view.scroll_x() == 300 && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(view.scroll_x() > 300, [NSString stringWithFormat:@"→ scrolls right (%.1f)", view.scroll_x()]);
+        return YES;
+    });
+    add(@"click customer", clickBox(@"customer", 1));
+    add(@"customer", ^BOOL {
+        expect([diagramSelection() isEqualToString:@"customer"] && [sidebarSelection() isEqualToString:@"customer"],
+               [NSString stringWithFormat:@"a click selects the box and its table in the sidebar (%@, %@)",
+                                          diagramSelection(), sidebarSelection()]);
+        expect([(id<NSMenuItemValidation>)gridView()
+                   validateMenuItem:[[NSApp.mainMenu itemWithTitle:@"Edit"].submenu itemWithTitle:@"Copy"]],
+               @"Copy takes the name of the selected table");
+        pressKey('\t', 48, @selector(insertTab:));
+        return YES;
+    });
+    add(@"tab", ^BOOL {
+        if (![diagramSelection() isEqualToString:@"order"] && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect([diagramSelection() isEqualToString:@"order"], [@"Tab selects the next table: " stringByAppendingString:diagramSelection()]);
+        rova::Session& session = rova::app().session;
+        [gridView() doCommandBySelector:@selector(insertBacktab:)];
+        [gridView() doCommandBySelector:@selector(insertBacktab:)];
+        const rova::ErView& view = session.diagram_view(session.active());
+        const rova::ErBox& last = view.diagram()->box(diagramBox(@"t30"));
+        expect([diagramSelection() isEqualToString:@"t30"] && last.x >= view.scroll_x() &&
+                   last.x + last.w <= view.scroll_x() + view.viewport().width_pt,
+               [@"⇧Tab goes round to the last table and scrolls to it: " stringByAppendingString:diagramSelection()]);
+        pressKey('\e', 53, @selector(cancelOperation:));
+        return YES;
+    });
+    add(@"esc", ^BOOL {
+        if (diagramSelection().length > 0 && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(diagramSelection().length == 0, @"Esc clears the selection");
+        NSPoint point;
+        expect(boxPoint(diagramBox(@"customer"), &point), @"the customer box is on screen");
+        NSArray<NSString*>* titles = diagramMenu(point);
+        expect([titles isEqualToArray:@[ @"Open Table", @"Copy Name", @"", @"Reload Diagram" ]] &&
+                   [diagramSelection() isEqualToString:@"customer"],
+               [@"a right click on a box selects it and offers to open it: "
+                   stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        rova::Session& session = rova::app().session;
+        const rova::WorkspaceLayout layout = session.layout();
+        session.diagram_view(session.active()).scroll_to(0, 0);
+        titles = diagramMenu(NSMakePoint(layout.results.x + 4, layout.results.y + 4));
+        expect([titles isEqualToArray:@[ @"Reload Diagram" ]] && diagramSelection().length == 0,
+               [@"a right click beside the boxes offers Reload Diagram: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        return YES;
+    });
+    add(@"open customer", clickBox(@"customer", 2));
+    add(@"customer tab", waitTableTab(@"customer", @"id", 0, @"a double click on a box opens its table"));
+    add(@"back", ^BOOL {
+        return choose(@"Window", @"Show Previous Tab");
+    });
+    add(@"reload", ^BOOL {
+        rova::Session& session = rova::app().session;
+        expect(session.is_diagram_tab(session.active()) && [diagramSelection() isEqualToString:@"customer"],
+               @"the diagram tab is still there with customer selected");
+        expect(execSqlite(path, "CREATE TABLE refund (id INTEGER PRIMARY KEY, "
+                                "order_id INTEGER NOT NULL REFERENCES \"order\" (id))"),
+               @"another connection adds a table with a key");
+        return choose(@"Query", @"Reload Diagram");
+    });
+    add(@"reloaded", waitDiagram(label, 35, 32, @"customer", @"Reload Diagram reads the new table and keeps the selection"));
+    add(@"again", ^BOOL {
+        rova::Session& session = rova::app().session;
+        const uint32_t tabs = session.visible_tab_count();
+        const uint32_t active = session.active();
+        expect([sidebarSelection() isEqualToString:@"customer"], @"the sidebar follows the selected box");
+        choose(@"View", @"Show ER Diagram");
+        expect(session.active() == active && session.visible_tab_count() == tabs,
+               @"Show ER Diagram again selects the tab that shows it");
+        return choose(@"File", @"Close Database");
+    });
+    add(@"closed database", ^BOOL {
+        rova::Session& session = rova::app().session;
+        uint32_t diagram = rova::kNoNode;
+        for (uint32_t i = 0; i < session.visible_tab_count(); i++) {
+            if (session.is_diagram_tab(session.tab_at(i))) {
+                diagram = session.tab_at(i);
+            }
+        }
+        expect(diagram != rova::kNoNode, @"the diagram tab outlives Close Database");
+        session.select_tab(diagram);
+        ((void (*)(id, SEL))objc_msgSend)(gridView(), sel_registerName("syncWorkspace"));
+        return YES;
+    });
+    add(@"open after close", clickBox(@"settings", 2));
+    add(@"refused", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        expect(session.is_diagram_tab(session.active()) && [workspaceStatus() containsString:@"Connect to this database again"],
+               [NSString stringWithFormat:@"a box of a closed database does not open (%@)", workspaceStatus()]);
+        return choose(@"File", @"Close Tab");
+    });
+    add(@"closed", ^BOOL {
+        rova::Session& session = rova::app().session;
+        for (uint32_t i = 0; i < session.visible_tab_count(); i++) {
+            expect(!session.is_diagram_tab(session.tab_at(i)), @"Close Tab closes the diagram tab");
+        }
+        expect(!session.busy(), @"nothing is left loading");
+        return YES;
+    });
+}
+
+static NSString* const kPeopleRows = @"SELECT * FROM people ORDER BY id";
 
 // Cell edits in table tabs on a copy of the SQLite file: the field over a cell, the context menu, the question
 // before a new result, Apply Changes and its failures, objects that take no edits, and the quit question.
@@ -3394,6 +3689,8 @@ static BOOL buildScenario(NSString* which) {
         addTable();
     } else if ([which isEqualToString:@"edit"]) {
         addEdit();
+    } else if ([which isEqualToString:@"diagram"]) {
+        addDiagram();
     } else if ([which isEqualToString:@"cleanup"]) {
         addCleanup();
     } else {

@@ -30,6 +30,25 @@ struct Emitter {
         solid(x0, y0, x1 - x0, y1 - y0, color);
     }
 
+    // Anti-aliased, for strokes that are neither horizontal nor vertical.
+    void line(float x0, float y0, float x1, float y1, float width, uint32_t color) {
+        if (count >= capacity) {
+            return;
+        }
+        const float inset = width * 0.5f + 1.0f;
+        const uint32_t mode = (x1 - x0) * (y1 - y0) < 0 ? kQuadLineRising : kQuadLine;
+        quads[count++] = {std::min(x0, x1) - inset,
+                          std::min(y0, y1) - inset,
+                          std::fabs(x1 - x0) + 2 * inset,
+                          std::fabs(y1 - y0) + 2 * inset,
+                          static_cast<uint16_t>(inset * 64),
+                          static_cast<uint16_t>(width * 64),
+                          0,
+                          0,
+                          color,
+                          mode};
+    }
+
     void glyph(const GlyphRef& g, float x, float y, uint32_t color) {
         if (count < capacity && g.w != 0) {
             quads[count++] = {x, y, static_cast<float>(g.w), static_cast<float>(g.h), g.x, g.y, g.w, g.h, color,

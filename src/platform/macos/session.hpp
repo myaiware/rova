@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/edit_set.hpp"
+#include "core/er_model.hpp"
 #include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "db/catalog.hpp"
@@ -13,6 +14,7 @@
 #include "db/sqlite_session.hpp"
 #include "db/sqlite_source.hpp"
 #include "render/chrome_view.hpp"
+#include "render/er_view.hpp"
 #include "render/grid_view.hpp"
 #include "render/sidebar_view.hpp"
 
@@ -34,6 +36,7 @@ static_assert(kTabCount <= kMaxWorkspaceTabs);
 enum class DbKind : uint8_t { None, Sqlite, Postgres, Mysql };
 enum class TxCommand : uint8_t { Begin, Commit, Rollback };
 enum class CommitState : uint8_t { None, Running, Done, Failed };
+enum class DiagramStage : uint8_t { None, Objects, Keys, Ready };
 
 struct Tab {
     TableStore store;
@@ -61,7 +64,29 @@ public:
     // connection; selects the tab that already shows it on this connection. Its index, or -1 with error() set.
     int32_t open_table_tab(uint32_t node);
     bool is_table_tab(uint32_t index) const { return is_query_tab(index) && query(index).table; }
-    bool has_editor(uint32_t index) const { return is_query_tab(index) && !query(index).table; }
+    bool has_editor(uint32_t index) const {
+        return is_query_tab(index) && !query(index).table && !query(index).diagram;
+    }
+    // The tables and foreign keys of the schema of a node of schema() in a tab of its own, read on its own
+    // connection; the home schema for kNoNode, the whole database on SQLite. Selects the tab that already shows it on
+    // this connection. Its index, or -1 with error() set.
+    int32_t open_diagram_tab(uint32_t node);
+    // The same by name; SQLite ignores the schema. A table of the schema starts selected.
+    int32_t open_diagram(StrView schema, StrView table);
+    bool is_diagram_tab(uint32_t index) const { return is_query_tab(index) && query(index).diagram; }
+    // Reads the tables and keys again; a read in flight is stopped first. The selection stays.
+    bool reload_diagram(uint32_t index);
+    bool shows_diagram() const;
+    ErView& diagram_view(uint32_t index) { return query(index).er_view; }
+    // The tables and keys of a diagram tab once it is drawn, else nullptr.
+    const ErModel* diagram_model(uint32_t index) const;
+    // A box of the tab's diagram, or kNoBox.
+    uint32_t diagram_selection(uint32_t index) const;
+    // Also selects its table in the sidebar while the sidebar shows the tab's connection.
+    void select_diagram_box(uint32_t index, uint32_t box);
+    // Its table tab, on the connection the sidebar shows; false with a note on another one.
+    bool open_diagram_box(uint32_t index, uint32_t box);
+    StrView diagram_box_name(uint32_t index, uint32_t box) const;
     // Runs the query of a table tab again; a run in flight is stopped first and the new one starts once it ended.
     bool reload_table(uint32_t index);
     // The WHERE condition of a table tab, empty for every row.
@@ -210,6 +235,9 @@ private:
     struct QueryTab {
         // An apply's worker reads these until the session below joins it, so they are destroyed after it.
         EditSet edits;
+        // A diagram tab's worker writes the objects, then the foreign keys, into these.
+        TableStore objects;
+        TableStore keys;
         // The UPDATE statements of an apply, released once it ended.
         Arena batch;
         EditBatch edit_batch;
@@ -240,10 +268,35 @@ private:
         // bind_result ran for the rows on screen.
         bool target_checked = false;
         uint32_t updated = 0;
+        // A diagram tab shows the schema named by schema; the models point into objects and keys.
+        bool diagram = false;
+        bool objects_retried = false;
+        DiagramStage stage = DiagramStage::None;
+        SchemaModel er_schema;
+        ErModel er_model;
+        ErDiagram er_diagram;
+        ErView er_view;
+        uint32_t er_selected = kNoBox;
+        // The selected table while the diagram is read again.
+        char er_kept_schema[256] = {};
+        char er_kept_object[256] = {};
     };
 
     bool load_current();
     void stop_loaders();
+    bool start_diagram(uint32_t index);
+    bool run_diagram_step(uint32_t index, const char* sql, TableStore* store);
+    void advance_diagram(uint32_t index);
+    void build_diagram(uint32_t index);
+    static void clear_diagram(QueryTab& q);
+    static void keep_diagram_selection(QueryTab& q);
+    // The object node of schema() with this schema and name, or kNoNode.
+    uint32_t find_object(StrView schema, StrView name) const;
+    // Opens the rows above an object node and selects it.
+    void reveal_object(uint32_t node);
+    // PostgreSQL public or the database a MySQL URL names, in decoded for MySQL.
+    StrView home_schema(char* decoded, uint32_t cap) const;
+    uint32_t home_schema_node() const;
     void start_catalog();
     void finish_catalog();
     void open_home_schema();
@@ -288,6 +341,7 @@ private:
 
     ChromeView chrome_view_;
     float editor_height_pt_ = kDefaultEditorHeightPt;
+    float char_w_pt_ = 0;
     char labels_[kTabCount][320] = {};
     char status_[512] = {};
     char placeholder_[256] = {};
