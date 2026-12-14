@@ -39,6 +39,24 @@ static bool parse_size(const char* text, float* w, float* h) {
     return true;
 }
 
+static bool parse_export_size(const char* text, rova::ErImageSize* size) {
+    static const struct {
+        const char* name;
+        rova::ErImageSize size;
+    } sizes[] = {{"200", rova::ErImageSize::Double},
+                 {"100", rova::ErImageSize::Full},
+                 {"50", rova::ErImageSize::Half},
+                 {"25", rova::ErImageSize::Quarter},
+                 {"largest", rova::ErImageSize::Largest}};
+    for (const auto& s : sizes) {
+        if (match(text, s.name)) {
+            *size = s.size;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void parse_arguments(int argc, char** argv, rova::Options& o) {
     for (int i = 1; i < argc; i++) {
         const char* arg = argv[i];
@@ -94,6 +112,21 @@ static void parse_arguments(int argc, char** argv, rova::Options& o) {
             o.sql = argv[++i];
         } else if (match(arg, "--diagram") && value) {
             o.diagram = argv[++i];
+        } else if (match(arg, "--export") && value) {
+            o.export_path = argv[++i];
+        } else if (match(arg, "--export-size") && value) {
+            if (!parse_export_size(argv[++i], &o.export_size)) {
+                fprintf(stderr, "rova: ignoring invalid --export-size '%s'\n", argv[i]);
+            } else {
+                o.export_size_set = true;
+            }
+        } else if (match(arg, "--export-theme") && value) {
+            const char* theme = argv[++i];
+            if (match(theme, "dark") || match(theme, "light")) {
+                o.export_theme = match(theme, "light") ? rova::ErTheme::Light : rova::ErTheme::Dark;
+            } else {
+                fprintf(stderr, "rova: ignoring invalid --export-theme '%s'\n", theme);
+            }
         }
     }
 }
@@ -118,6 +151,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (options.export_path && !options.diagram) {
+        fprintf(stderr, "rova: --export needs --diagram\n");
+        return 2;
+    }
+    if (options.export_path && options.snapshot) {
+        fprintf(stderr, "rova: use either --export or --snapshot\n");
+        return 2;
+    }
+
+    if (options.export_path) {
+        return rova::run_export(options);
+    }
     if (options.snapshot) {
         return rova::run_snapshot(options);
     }

@@ -5,6 +5,8 @@
 #include "core/schema_model.hpp"
 #include "core/table_store.hpp"
 #include "render/chrome_view.hpp"
+#include "render/er_export.hpp"
+#include "render/er_palette.hpp"
 #include "render/glyph_atlas.hpp"
 #include "render/grid_view.hpp"
 #include "render/hud.hpp"
@@ -17,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include <dlfcn.h>
 
 #define CHECK(cond)                                                                \
     do {                                                                           \
@@ -1408,6 +1412,234 @@ static void test_er_render(id<MTLDevice> device, id<MTLLibrary> library) {
     renderer.shutdown();
 }
 
+static bool bitmap_is(const ErBitmap& b, double scale, double x_pt, double y_pt, uint32_t color) {
+    const uint32_t x = uint32_t(std::floor(x_pt * scale)), y = uint32_t(std::floor(y_pt * scale));
+    const uint8_t* p = b.pixels + size_t(y) * b.stride + size_t(x) * 4;
+    return p[2] == (color & 0xFF) && p[1] == ((color >> 8) & 0xFF) && p[0] == ((color >> 16) & 0xFF) && p[3] == 0xFF;
+}
+
+static void check_er_bitmap(const ErFixture& f, const ErBitmap& b, double scale, const ErPalette& p) {
+    const ErDiagram& d = f.diagram;
+    const ErBox& customers = d.box(0);
+    CHECK(bitmap_is(b, scale, 4, 4, p.background));
+    CHECK(bitmap_is(b, scale, customers.x + customers.w / 2, customers.y + customers.h - 3, p.box));
+    CHECK(bitmap_is(b, scale, customers.x + customers.w - 3, customers.y + 3, p.header));
+    CHECK(bitmap_is(b, scale, customers.x + 0.25, customers.y + customers.h / 2, p.border));
+    // The title is drawn into the header in its own colour.
+    const ErMetrics& m = d.metrics();
+    uint32_t lit = 0;
+    for (uint32_t y = uint32_t(customers.y * scale); y < uint32_t((customers.y + m.header_h) * scale); ++y) {
+        for (uint32_t x = uint32_t((customers.x + m.pad) * scale); x < uint32_t((customers.x + m.pad + 9 * m.char_w) * scale);
+             ++x) {
+            const uint8_t* px = b.pixels + size_t(y) * b.stride + size_t(x) * 4;
+            const int title_r = int(p.title & 0xFF), header_r = int(p.header & 0xFF);
+            lit += std::abs(int(px[2]) - title_r) < std::abs(int(px[2]) - header_r) ? 1 : 0;
+        }
+    }
+    CHECK(lit > 40);
+    // The middle of every diagonal stroke is drawn, a few points beside it is not.
+    uint32_t diagonals = 0;
+    for (uint32_t i = 0; i < d.edge_count(); ++i) {
+        const ErEdge& e = d.edge(i);
+        for (uint32_t s = 0; s < e.segment_count; ++s) {
+            const ErSegment& g = d.segment(e.first_segment + s);
+            if (g.x0 == g.x1 || g.y0 == g.y1) {
+                continue;
+            }
+            ++diagonals;
+            const uint32_t mx = uint32_t(std::floor((g.x0 + g.x1) / 2 * scale));
+            const uint32_t my = uint32_t(std::floor((g.y0 + g.y1) / 2 * scale));
+            const uint8_t* mid = b.pixels + size_t(my) * b.stride + size_t(mx) * 4;
+            const int bg_r = int(p.background & 0xFF), edge_r = int(p.edge & 0xFF);
+            CHECK(std::abs(int(mid[2]) - edge_r) < std::abs(int(mid[2]) - bg_r));
+        }
+    }
+    CHECK(diagonals >= 10);
+    const ErBox& items = d.box(1);
+    CHECK(bitmap_is(b, scale, items.x - m.mark / 2, items.y + m.header_h + m.row_h / 2 - m.mark, p.background));
+}
+
+static ErExportPlan check_plan(const ErDiagram& d, ErExportFormat format, ErImageSize size, const char* expected) {
+    const ErExportPlan plan = er_export_plan(d, format, size);
+    char text[160];
+    er_describe_plan(text, sizeof text, format, plan);
+    if (strcmp(text, expected) != 0) {
+        fprintf(stderr, "plan text \"%s\", expected \"%s\"\n", text, expected);
+        CHECK(false);
+    }
+    return plan;
+}
+
+static void test_er_export() {
+    CTFontRef regular = menlo();
+    CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(regular, 0, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
+    CHECK(bold);
+    GlyphAtlas atlas;
+    CHECK(atlas.init(regular, nullptr, 12, 1, 16));
+    const ErExportFonts fonts = {regular, bold};
+    ErFixture f;
+    make_er_fixture(f, atlas.advance_pt());
+    const ErDiagram& d = f.diagram;
+    const uint32_t w1 = uint32_t(std::ceil(d.width())), h1 = uint32_t(std::ceil(d.height()));
+    const uint32_t w2 = uint32_t(std::ceil(d.width() * 2)), h2 = uint32_t(std::ceil(d.height() * 2));
+    char expected[160];
+
+    ErDiagram empty;
+    CHECK(!check_plan(empty, ErExportFormat::Png, ErImageSize::Full, "Nothing to export").fits);
+    snprintf(expected, sizeof expected, "%u × %u px", w2, h2);
+    const ErExportPlan png = check_plan(d, ErExportFormat::Png, ErImageSize::Double, expected);
+    CHECK(png.fits && png.scale == 2 && png.width == w2 && png.height == h2);
+    const ErExportPlan largest = check_plan(d, ErExportFormat::Jpeg, ErImageSize::Largest, expected);
+    CHECK(largest.fits && largest.scale == 2);
+    snprintf(expected, sizeof expected, "%u × %u pt, 1 page", w1, h1);
+    CHECK(check_plan(d, ErExportFormat::Pdf, ErImageSize::Double, expected).scale == 1);
+    snprintf(expected, sizeof expected, "%u × %u, scalable", w1, h1);
+    CHECK(check_plan(d, ErExportFormat::Svg, ErImageSize::Quarter, expected).fits);
+
+    // 25690 x 61454 pt: 200% passes the limits, Largest stays just within them, the page is drawn smaller.
+    ErFixture big;
+    make_random_er(big, 400, atlas.advance_pt());
+    const ErDiagram& bd = big.diagram;
+    const ErExportPlan big_double = er_export_plan(bd, ErExportFormat::Png, ErImageSize::Double);
+    snprintf(expected, sizeof expected, "%u × %u px, over the limit of 16384 px a side and 64 megapixels",
+             big_double.width, big_double.height);
+    CHECK(!check_plan(bd, ErExportFormat::Png, ErImageSize::Double, expected).fits);
+    const ErExportPlan big_largest = er_export_plan(bd, ErExportFormat::Png, ErImageSize::Largest);
+    CHECK(big_largest.fits && big_largest.scale > 0.2 && big_largest.scale < 0.21);
+    CHECK(uint64_t(big_largest.width) * big_largest.height <= kErMaxImagePixels);
+    CHECK(uint64_t(big_largest.width + 4) * (big_largest.height + 4) > kErMaxImagePixels);
+    const ErExportPlan big_pdf = er_export_plan(bd, ErExportFormat::Pdf, ErImageSize::Full);
+    CHECK(big_pdf.fits && big_pdf.height == 14400 && big_pdf.width < 14400);
+    snprintf(expected, sizeof expected, "%u × 14400 pt, 1 page, drawn at 23%%", big_pdf.width);
+    check_plan(bd, ErExportFormat::Pdf, ErImageSize::Full, expected);
+
+    CHECK(er_default_image_size(d) == ErImageSize::Double && er_default_image_size(bd) == ErImageSize::Largest);
+    ErExportFormat format = ErExportFormat::Png;
+    CHECK(er_format_of_path("/tmp/a.b/Diagram.JPEG", &format) && format == ErExportFormat::Jpeg);
+    CHECK(er_format_of_path("x.svg", &format) && format == ErExportFormat::Svg);
+    CHECK(!er_format_of_path("/tmp/a.png/file", &format) && !er_format_of_path("notes.txt", &format) &&
+          !er_format_of_path(nullptr, &format));
+
+    // The preview fits the diagram into its box, at most at its size, and no sharper than a 25% image.
+    const ErPreview fitted = er_preview_plan(bd, ErExportFormat::Pdf, big_pdf, 680, 340, 2);
+    CHECK(std::fabs(fitted.shown_height - 340) < 1e-6 && fitted.shown_width < 680 &&
+          std::fabs(fitted.scale - 680 / bd.height()) < 1e-12 && fitted.height == 680);
+    const ErPreview actual =
+        er_preview_plan(d, ErExportFormat::Svg, er_export_plan(d, ErExportFormat::Svg, ErImageSize::Full), 4000, 4000, 2);
+    CHECK(actual.shown_width == d.width() && actual.scale == 2 && actual.width == w2 && actual.height == h2);
+    const ErPreview soft =
+        er_preview_plan(d, ErExportFormat::Png, er_export_plan(d, ErExportFormat::Png, ErImageSize::Quarter), 4000, 4000, 2);
+    CHECK(soft.scale == 0.25 && soft.shown_width == d.width());
+
+    // Images: the tab's colours at 200%, and the light theme.
+    Arena dark_pixels;
+    ErBitmap dark = {};
+    uint64_t start = monotonic_ns();
+    CHECK(er_render_bitmap(d, ErTheme::Dark, fonts, png.scale, png.width, png.height, dark_pixels, &dark));
+    const double bitmap_ms = double(monotonic_ns() - start) / 1e6;
+    CHECK(dark.width == w2 && dark.height == h2 && dark.stride == w2 * 4);
+    CHECK(reinterpret_cast<uintptr_t>(dark.pixels) % kPageSize == 0);
+    check_er_bitmap(f, dark, png.scale, kErDark);
+    Arena light_pixels;
+    ErBitmap light = {};
+    CHECK(er_render_bitmap(d, ErTheme::Light, fonts, png.scale, png.width, png.height, light_pixels, &light));
+    check_er_bitmap(f, light, png.scale, kErLight);
+    Arena small;
+    ErBitmap none = {};
+    CHECK(!er_render_bitmap(d, ErTheme::Dark, fonts, 2, kErMaxImageSide + 1, 1, small, &none));
+    CHECK(!er_render_bitmap(d, ErTheme::Dark, fonts, 2, 8193, 8193, small, &none));
+    CHECK(small.reserve(page_round_up(size_t(w2) * h2 * 16)));
+    char path[512];
+    snprintf(path, sizeof path, "%s/er_export_dark.png", output_dir());
+    write_png(path, dark.pixels, dark.stride, 0, 0, dark.width, dark.height, small);
+    snprintf(path, sizeof path, "%s/er_export_light.png", output_dir());
+    write_png(path, light.pixels, light.stride, 0, 0, light.width, light.height, small);
+
+    // SVG: one element per part, sizes in points.
+    Arena svg_out;
+    StrView svg = {};
+    CHECK(er_write_svg(d, ErTheme::Light, 12, svg_out, &svg));
+    CHECK(!er_write_svg(empty, ErTheme::Light, 12, svg_out, &svg) && svg.len == 0);
+    CHECK(er_write_svg(d, ErTheme::Light, 12, svg_out, &svg));
+    NSData* data = [NSData dataWithBytesNoCopy:const_cast<char*>(svg.ptr) length:svg.len freeWhenDone:NO];
+    NSError* error = nil;
+    NSXMLDocument* xml = [[NSXMLDocument alloc] initWithData:data options:0 error:&error];
+    CHECK(xml != nil);
+    NSString* svg_width = [NSString stringWithFormat:@"%u", w1];
+    CHECK([[[xml rootElement] attributeForName:@"width"].stringValue isEqualToString:svg_width]);
+    uint32_t runs = 0, edges = 0;
+    for (uint32_t i = 0; i < d.box_count(); ++i) {
+        runs += d.box(i).text_count;
+    }
+    for (uint32_t i = 0; i < d.edge_count(); ++i) {
+        edges += d.edge(i).segment_count > 0 ? 1 : 0;
+    }
+    auto count = [&](NSString* name) {
+        NSString* path = [NSString stringWithFormat:@"//*[local-name()='%@']", name];
+        return uint32_t([xml nodesForXPath:path error:nil].count);
+    };
+    CHECK(count(@"rect") == 1 + 3 * d.box_count());
+    CHECK(count(@"path") == edges + d.box_count());
+    CHECK(count(@"text") == runs);
+    snprintf(path, sizeof path, "%s/er_export.svg", output_dir());
+    FILE* file = fopen(path, "wb");
+    CHECK(file && fwrite(svg.ptr, 1, svg.len, file) == svg.len);
+    fclose(file);
+
+    // Markup in a name stays text; a control character shows as a space, as in the tab.
+    ErFixture named;
+    static const char* const catalog[] = {"public", "a&b<c>\"d\001e", "table", "id", "integer", "1", "1"};
+    CHECK(fill_rows(named.catalog, kCatalogColumns, catalog, 1));
+    CHECK(fill_rows(named.keys, kKeysColumns, nullptr, 0));
+    CHECK(named.schema.build(named.catalog, false));
+    CHECK(named.model.build(named.schema, &named.keys, {"public", 6}, false, false));
+    CHECK(named.diagram.layout(named.model, er_metrics(atlas.advance_pt())));
+    Arena named_out;
+    CHECK(er_write_svg(named.diagram, ErTheme::Dark, 12, named_out, &svg));
+    data = [NSData dataWithBytesNoCopy:const_cast<char*>(svg.ptr) length:svg.len freeWhenDone:NO];
+    xml = [[NSXMLDocument alloc] initWithData:data options:0 error:&error];
+    CHECK(xml != nil);
+    NSArray* texts = [xml nodesForXPath:@"//*[local-name()='text']" error:nil];
+    bool found = false;
+    for (NSXMLNode* node in texts) {
+        found = found || [node.stringValue isEqualToString:@"a&b<c>\"d e"];
+    }
+    CHECK(found);
+
+    // PDF: one page of the plan's size whose names a reader can find and copy.
+    snprintf(path, sizeof path, "%s/er_export.pdf", output_dir());
+    const ErExportPlan pdf = er_export_plan(d, ErExportFormat::Pdf, ErImageSize::Full);
+    CHECK(er_write_pdf(path, d, ErTheme::Light, fonts, {"public diagram", 14}, pdf));
+    NSURL* url = [NSURL fileURLWithPath:@(path)];
+    CGPDFDocumentRef doc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)url);
+    CHECK(doc && CGPDFDocumentGetNumberOfPages(doc) == 1);
+    const CGRect media = CGPDFPageGetBoxRect(CGPDFDocumentGetPage(doc, 1), kCGPDFMediaBox);
+    CHECK(media.size.width == pdf.width && media.size.height == pdf.height);
+    CGPDFStringRef title = nullptr;
+    CHECK(CGPDFDictionaryGetString(CGPDFDocumentGetInfo(doc), "Title", &title));
+    CFStringRef title_text = CGPDFStringCopyTextString(title);
+    CHECK(title_text && CFStringCompare(title_text, CFSTR("public diagram"), 0) == kCFCompareEqualTo);
+    CFRelease(title_text);
+    CGPDFDocumentRelease(doc);
+    CHECK(dlopen("/System/Library/Frameworks/PDFKit.framework/PDFKit", RTLD_LAZY));
+    Class reader_class = NSClassFromString(@"PDFDocument");
+    CHECK(reader_class);
+    id reader = [[reader_class alloc] initWithURL:url];
+    NSString* page_text = [reader string];
+    CHECK([page_text containsString:@"order_items"] && [page_text containsString:@"customer_id"]);
+
+    snprintf(path, sizeof path, "%s/er_export_big.pdf", output_dir());
+    start = monotonic_ns();
+    CHECK(er_write_pdf(path, bd, ErTheme::Dark, fonts, {"big", 3}, big_pdf));
+    const double big_pdf_ms = double(monotonic_ns() - start) / 1e6;
+    Arena big_svg_out;
+    CHECK(er_write_svg(bd, ErTheme::Dark, 12, big_svg_out, &svg));
+    printf("er export ok: %ux%u px in %.1f ms, %u boxes as PDF in %.0f ms, SVG %u KB\n", dark.width, dark.height,
+           bitmap_ms, bd.box_count(), big_pdf_ms, svg.len >> 10);
+    CFRelease(bold);
+    CFRelease(regular);
+}
+
 static void test_metal(id<MTLDevice> device, id<MTLLibrary> library) {
     CTFontRef font = menlo();
     MetalRenderer renderer;
@@ -1529,6 +1761,7 @@ int main() {
     test_sidebar_chrome_hits();
     test_sidebar_view();
     test_er_view();
+    test_er_export();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     CHECK(device);
     id<MTLLibrary> library = make_library(device);

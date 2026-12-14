@@ -1,9 +1,13 @@
 // Drives Rova's connection and Run SQL sheets and the query tabs from inside the app, so it needs no Accessibility permission.
 // scripts/ui_harness.sh injects it with DYLD_INSERT_LIBRARIES; its usage text lists the scenarios and variables.
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
 #include <netinet/in.h>
+#include <algorithm>
+#include <cmath>
 #include <sqlite3.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -3049,6 +3053,222 @@ static NSArray<NSString*>* diagramMenu(NSPoint point) {
     return [menu.itemArray valueForKey:@"title"] ?: @[];
 }
 
+// The sRGB colour of a pixel of the export sheet's preview, 0xRRGGBB, or UINT32_MAX without one.
+static uint32_t previewPixel(double fx, double fy) {
+    NSWindow* sheet = sheetNamed(@"export.sheet");
+    id layer = [find(sheet.contentView, @"export.preview").layer.sublayers firstObject];
+    CGImageRef image = (__bridge CGImageRef)[layer contents];
+    if (!image) {
+        return UINT32_MAX;
+    }
+    const size_t x = std::min(CGImageGetWidth(image) - 1, (size_t)(fx * CGImageGetWidth(image)));
+    const size_t y = std::min(CGImageGetHeight(image) - 1, (size_t)(fy * CGImageGetHeight(image)));
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(image));
+    const uint8_t* p = CFDataGetBytePtr(data) + y * CGImageGetBytesPerRow(image) + x * 4;
+    const uint32_t rgb = (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | p[0];
+    CFRelease(data);
+    return rgb;
+}
+
+static NSString* diagramPixels(double scale) {
+    rova::Session& session = rova::app().session;
+    uint64_t generation = 0;
+    const rova::ErDiagram* d = session.drawn_diagram(session.active(), &generation);
+    return d ? [NSString stringWithFormat:@"%u × %u px", (unsigned)std::ceil(d->width() * scale - 1e-6),
+                                          (unsigned)std::ceil(d->height() * scale - 1e-6)]
+             : @"";
+}
+
+static BOOL exportTo(NSString* file) {
+    id controller = sheetNamed(@"export.sheet").delegate;
+    return controller && ((BOOL (*)(id, SEL, id))objc_msgSend)(controller, sel_registerName("exportToPath:"), file);
+}
+
+// The export sheet of a diagram tab: its preview follows the theme, every format writes a file of the diagram's
+// size, Export… asks for a file name, and a reload under the sheet holds the export until the new diagram is drawn.
+static void addDiagramExport(NSString* path, NSString* label) {
+    NSString* png = [gDir stringByAppendingPathComponent:@"export.png"];
+    add(@"export menu", ^BOOL {
+        NSMenuItem* item = [[NSApp.mainMenu itemWithTitle:@"File"].submenu itemWithTitle:@"Export Diagram…"];
+        expect([item.keyEquivalent isEqualToString:@"e"] &&
+                   item.keyEquivalentModifierMask == (NSEventModifierFlagCommand | NSEventModifierFlagShift),
+               @"Export Diagram… is ⇧⌘E");
+        return choose(@"File", @"Export Diagram…");
+    });
+    add(@"export sheet", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"export.sheet");
+        if ((!sheet || previewPixel(0, 0) == UINT32_MAX) && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(sheet != nil, @"Export Diagram… opens the export sheet");
+        NSString* plan = [control(@"export.plan") stringValue];
+        expect([[control(@"export.plan") stringValue] isEqualToString:diagramPixels(2)] &&
+                   [control(@"export.export") isEnabled] && !menuEnabled(@"Query", @"Reload Diagram") &&
+                   !menuEnabled(@"File", @"Export Diagram…"),
+               [NSString stringWithFormat:@"the sheet starts with a PNG at 200%% (%@) and holds the menus", plan]);
+        expect([[control(@"export.title") stringValue] isEqualToString:[@"Export " stringByAppendingString:label]],
+               @"the sheet names the diagram");
+        const uint32_t dark = previewPixel(0.002, 0.002);
+        expect(dark == 0x1E1F23, [NSString stringWithFormat:@"the preview shows the tab's colours (%06X)", dark]);
+        choosePopup(@"export.theme", @"Light");
+        const uint32_t light = previewPixel(0.002, 0.002);
+        expect(light == 0xFFFFFF, [NSString stringWithFormat:@"the preview follows the Light theme (%06X)", light]);
+        choosePopup(@"export.format", @"PDF");
+        expect(![control(@"export.size") isEnabled] && [[control(@"export.plan") stringValue] hasSuffix:@"pt, 1 page"],
+               [@"a PDF is one page in points and takes no size: " stringByAppendingString:[control(@"export.plan") stringValue]]);
+        choosePopup(@"export.format", @"PNG");
+        choosePopup(@"export.size", @"25%");
+        expect([[control(@"export.plan") stringValue] isEqualToString:diagramPixels(0.25)],
+               [@"the size sets the pixels: " stringByAppendingString:[control(@"export.plan") stringValue]]);
+        shoot(sheet, @"41_export_sheet");
+        choosePopup(@"export.size", @"200%");
+        choosePopup(@"export.theme", @"Dark");
+        click(@"export.export");
+        return YES;
+    });
+    add(@"save panel", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"export.sheet");
+        NSSavePanel* panel = (NSSavePanel*)sheet.attachedSheet;
+        if (![panel isKindOfClass:[NSSavePanel class]] && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect([panel isKindOfClass:[NSSavePanel class]] &&
+                   [panel.nameFieldStringValue isEqualToString:[label stringByAppendingString:@".png"]] &&
+                   [panel.allowedContentTypes isEqualToArray:@[ UTTypePNG ]],
+               [NSString stringWithFormat:@"Export… asks where to save %@", panel.nameFieldStringValue]);
+        [panel cancel:nil];
+        return YES;
+    });
+    add(@"panel cancelled", ^BOOL {
+        NSWindow* sheet = sheetNamed(@"export.sheet");
+        if (sheet.attachedSheet && !ticks(40)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(sheet && !sheet.attachedSheet, @"cancelling the save panel keeps the export sheet");
+        NSString* locked = [gDir stringByAppendingPathComponent:@"locked"];
+        mkdir(locked.fileSystemRepresentation, 0500);
+        const BOOL refused = !exportTo([locked stringByAppendingPathComponent:@"export.png"]);
+        chmod(locked.fileSystemRepresentation, 0700);
+        NSString* why = [control(@"export.status") stringValue];
+        expect(refused && sheetNamed(@"export.sheet") != nil &&
+                   [why isEqualToString:@"Could not write the file: Permission denied"],
+               [@"a folder it cannot write to keeps the sheet and says why: " stringByAppendingString:why]);
+        choosePopup(@"export.theme", @"Dark");
+        expect([control(@"export.status") stringValue].length == 0, @"changing an option clears the reason");
+        expect(exportTo(png) && sheetNamed(@"export.sheet") == nil, @"exporting a PNG ends the sheet");
+        NSBitmapImageRep* rep = (NSBitmapImageRep*)[NSBitmapImageRep imageRepWithContentsOfFile:png];
+        NSString* size = [NSString stringWithFormat:@"%ld × %ld px", (long)rep.pixelsWide, (long)rep.pixelsHigh];
+        // The samples as stored: colorAtX:y: tags them with a calibrated colour space, which a conversion then shifts.
+        NSUInteger corner[4] = {};
+        [rep getPixel:corner atX:1 y:1];
+        expect(rep && [size isEqualToString:diagramPixels(2)] && std::fabs(rep.size.width * 2 - rep.pixelsWide) < 1 &&
+                   rep.colorSpace.colorSpaceModel == NSColorSpaceModelRGB && corner[0] == 0x1E && corner[1] == 0x1F &&
+                   corner[2] == 0x23,
+               [NSString stringWithFormat:@"the PNG has the diagram at 200%% in the tab's colours, at 144 dpi (%@)", size]);
+        expect([workspaceStatus() containsString:@" Exported export.png "],
+               [@"the status bar names the file: " stringByAppendingString:workspaceStatus()]);
+        return YES;
+    });
+    NSArray<NSArray<NSString*>*>* formats = @[ @[ @"JPEG", @"jpg", @"Dark" ], @[ @"SVG", @"svg", @"Dark" ],
+                                                @[ @"PDF", @"pdf", @"Light" ] ];
+    for (NSArray<NSString*>* format in formats) {
+        NSString* file = [gDir stringByAppendingPathComponent:[@"export." stringByAppendingString:format[1]]];
+        add([@"open for " stringByAppendingString:format[0]], ^BOOL {
+            if (![format[0] isEqualToString:@"JPEG"]) {
+                return choose(@"File", @"Export Diagram…");
+            }
+            rova::Session& session = rova::app().session;
+            session.diagram_view(session.active()).scroll_to(0, 0);
+            const rova::WorkspaceLayout layout = session.layout();
+            NSMenu* menu = [gridView() menuForEvent:mouseAt(NSEventTypeRightMouseDown,
+                                                            NSMakePoint(layout.results.x + 4, layout.results.y + 4), 1)];
+            [menu update];
+            const NSInteger i = [menu indexOfItemWithTitle:@"Export Diagram…"];
+            expect(i >= 0 && [menu itemAtIndex:i].enabled, @"the diagram's context menu offers Export Diagram…");
+            if (i >= 0) {
+                [menu performActionForItemAtIndex:i];
+            }
+            return YES;
+        });
+        add([@"export " stringByAppendingString:format[0]], ^BOOL {
+            if (!sheetNamed(@"export.sheet") && !ticks(20)) {
+                return NO;
+            }
+            gWait = 0;
+            choosePopup(@"export.format", format[0]);
+            choosePopup(@"export.theme", format[2]);
+            expect(exportTo(file) && sheetNamed(@"export.sheet") == nil,
+                   [NSString stringWithFormat:@"exporting %@ writes %@", format[0], file.lastPathComponent]);
+            rova::Session& session = rova::app().session;
+            uint64_t generation = 0;
+            const rova::ErDiagram* d = session.drawn_diagram(session.active(), &generation);
+            const NSSize points = d ? NSMakeSize(std::ceil(d->width()), std::ceil(d->height())) : NSZeroSize;
+            NSData* data = [NSData dataWithContentsOfFile:file];
+            if ([format[0] isEqualToString:@"JPEG"]) {
+                NSBitmapImageRep* rep = [NSBitmapImageRep imageRepWithData:data];
+                const uint8_t* bytes = (const uint8_t*)data.bytes;
+                expect(data.length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 &&
+                           [[NSString stringWithFormat:@"%ld × %ld px", (long)rep.pixelsWide, (long)rep.pixelsHigh]
+                               isEqualToString:diagramPixels(2)],
+                       @"the JPEG has the diagram at 200%");
+            } else if ([format[0] isEqualToString:@"SVG"]) {
+                NSXMLDocument* xml = data ? [[NSXMLDocument alloc] initWithData:data options:0 error:nil] : nil;
+                NSArray* texts = [xml nodesForXPath:@"//*[local-name()='text'][.='customer']" error:nil];
+                expect(xml && [[xml.rootElement attributeForName:@"width"].stringValue doubleValue] == points.width &&
+                           texts.count == 1,
+                       @"the SVG is the diagram's size in points and holds its names as text");
+            } else {
+                NSPDFImageRep* rep = data ? [NSPDFImageRep imageRepWithData:data] : nil;
+                expect(rep.pageCount == 1 && NSEqualSizes(rep.bounds.size, points),
+                       [NSString stringWithFormat:@"the PDF is one page of the diagram's size (%.0f × %.0f pt)",
+                                                  rep.bounds.size.width, rep.bounds.size.height]);
+            }
+            return YES;
+        });
+    }
+    add(@"open for reload", ^BOOL {
+        return choose(@"File", @"Export Diagram…");
+    });
+    add(@"reload under the sheet", ^BOOL {
+        if (!sheetNamed(@"export.sheet") && !ticks(20)) {
+            return NO;
+        }
+        gWait = 0;
+        choosePopup(@"export.format", @"SVG");
+        rova::Session& session = rova::app().session;
+        expect(execSqlite(path, "CREATE TABLE audit (id INTEGER PRIMARY KEY, refund_id INTEGER REFERENCES refund (id))"),
+               @"another connection adds a table");
+        expect(session.reload_diagram(session.active()), @"the diagram is read again under the sheet");
+        expect(!exportTo([gDir stringByAppendingPathComponent:@"export-reading.svg"]) && sheetNamed(@"export.sheet") &&
+                   [[control(@"export.status") stringValue] containsString:@"read again"],
+               [@"the sheet exports nothing while the diagram is read: " stringByAppendingString:[control(@"export.status") stringValue]]);
+        return YES;
+    });
+    add(@"redrawn under the sheet", ^BOOL {
+        rova::Session& session = rova::app().session;
+        session.refresh();
+        const rova::ErModel* model = session.diagram_model(session.active());
+        const BOOL drawn = model && model->entity_count() == 36 && [control(@"export.export") isEnabled] &&
+                           [[control(@"export.plan") stringValue] hasSuffix:@", scalable"];
+        if (!drawn && !ticks(200)) {
+            return NO;
+        }
+        gWait = 0;
+        expect(drawn, [NSString stringWithFormat:@"the sheet takes the new diagram once it is drawn (%@)",
+                                                 [control(@"export.plan") stringValue]]);
+        NSString* svg = [gDir stringByAppendingPathComponent:@"export-reloaded.svg"];
+        expect(exportTo(svg), @"and exports it");
+        NSData* data = [NSData dataWithContentsOfFile:svg];
+        NSXMLDocument* xml = data ? [[NSXMLDocument alloc] initWithData:data options:0 error:nil] : nil;
+        expect([xml nodesForXPath:@"//*[local-name()='text'][.='audit']" error:nil].count == 1,
+               @"the file shows the new table");
+        return YES;
+    });
+}
+
 // ER diagram tabs on a new SQLite file with foreign keys: Show ER Diagram, the mouse and keys on boxes, the menus,
 // opening a table, Reload Diagram after another connection added a table, the tab after Close Database.
 static void addDiagram(void) {
@@ -3188,7 +3408,7 @@ static void addDiagram(void) {
         NSPoint point;
         expect(boxPoint(diagramBox(@"customer"), &point), @"the customer box is on screen");
         NSArray<NSString*>* titles = diagramMenu(point);
-        expect([titles isEqualToArray:@[ @"Open Table", @"Copy Name", @"", @"Reload Diagram" ]] &&
+        expect([titles isEqualToArray:@[ @"Open Table", @"Copy Name", @"", @"Reload Diagram", @"Export Diagram…" ]] &&
                    [diagramSelection() isEqualToString:@"customer"],
                [@"a right click on a box selects it and offers to open it: "
                    stringByAppendingString:[titles componentsJoinedByString:@", "]]);
@@ -3196,8 +3416,9 @@ static void addDiagram(void) {
         const rova::WorkspaceLayout layout = session.layout();
         session.diagram_view(session.active()).scroll_to(0, 0);
         titles = diagramMenu(NSMakePoint(layout.results.x + 4, layout.results.y + 4));
-        expect([titles isEqualToArray:@[ @"Reload Diagram" ]] && diagramSelection().length == 0,
-               [@"a right click beside the boxes offers Reload Diagram: " stringByAppendingString:[titles componentsJoinedByString:@", "]]);
+        expect([titles isEqualToArray:@[ @"Reload Diagram", @"Export Diagram…" ]] && diagramSelection().length == 0,
+               [@"a right click beside the boxes offers Reload Diagram and Export Diagram…: "
+                   stringByAppendingString:[titles componentsJoinedByString:@", "]]);
         return YES;
     });
     add(@"open customer", clickBox(@"customer", 2));
@@ -3212,9 +3433,15 @@ static void addDiagram(void) {
         expect(execSqlite(path, "CREATE TABLE refund (id INTEGER PRIMARY KEY, "
                                 "order_id INTEGER NOT NULL REFERENCES \"order\" (id))"),
                @"another connection adds a table with a key");
-        return choose(@"Query", @"Reload Diagram");
+        choose(@"Query", @"Reload Diagram");
+        const rova::WorkspaceLayout layout = session.layout();
+        NSArray<NSString*>* titles = diagramMenu(NSMakePoint(layout.results.x + 4, layout.results.y + 4));
+        expect(!menuEnabled(@"File", @"Export Diagram…") && ![titles containsObject:@"Export Diagram…"],
+               @"while the diagram is read again, nothing offers to export it");
+        return YES;
     });
     add(@"reloaded", waitDiagram(label, 35, 32, @"customer", @"Reload Diagram reads the new table and keeps the selection"));
+    addDiagramExport(path, label);
     add(@"again", ^BOOL {
         rova::Session& session = rova::app().session;
         const uint32_t tabs = session.visible_tab_count();

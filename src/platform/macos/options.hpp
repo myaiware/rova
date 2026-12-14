@@ -1,5 +1,7 @@
 #pragma once
 
+#include "render/er_export.hpp"
+
 #include <cstdint>
 
 namespace rova {
@@ -13,6 +15,11 @@ struct Options {
     const char* connection = nullptr;
     const char* sql = nullptr;
     const char* diagram = nullptr;
+    const char* export_path = nullptr;
+    // Unset picks the size the export sheet starts with.
+    bool export_size_set = false;
+    ErImageSize export_size = ErImageSize::Double;
+    ErTheme export_theme = ErTheme::Dark;
     float width = 1280;
     float height = 800;
     float scale = 2;

@@ -1998,6 +1998,7 @@ const ErModel* Session::diagram_model(uint32_t index) const {
 }
 
 void Session::clear_diagram(QueryTab& q) {
+    q.er_generation++;
     q.er_view.set_diagram(nullptr);
     q.er_diagram.clear();
     q.er_model.clear();
@@ -2100,6 +2101,7 @@ void Session::build_diagram(uint32_t index) {
         return;
     }
     q.er_view.set_diagram(&q.er_diagram);
+    q.er_generation++;
     const StrView kept_schema = {q.er_kept_schema, static_cast<uint32_t>(strlen(q.er_kept_schema))};
     const StrView kept_object = {q.er_kept_object, static_cast<uint32_t>(strlen(q.er_kept_object))};
     for (uint32_t e = 0; kept_object.len > 0 && e < q.er_model.entity_count(); e++) {
@@ -2173,6 +2175,30 @@ StrView Session::diagram_box_name(uint32_t index, uint32_t box) const {
         return {nullptr, 0};
     }
     return query(index).er_model.entity(box).name;
+}
+
+const ErDiagram* Session::drawn_diagram(uint32_t index, uint64_t* generation) const {
+    if (!is_diagram_tab(index)) {
+        return nullptr;
+    }
+    const QueryTab& q = query(index);
+    *generation = q.er_generation;
+    const bool drawn = q.stage == DiagramStage::Ready && q.er_view.diagram() == &q.er_diagram;
+    return drawn && q.er_diagram.box_count() > 0 ? &q.er_diagram : nullptr;
+}
+
+uint32_t Session::diagram_title(uint32_t index, char* out, uint32_t cap) const {
+    if (cap == 0) {
+        return 0;
+    }
+    Buf b{out, cap, 0};
+    out[0] = 0;
+    if (is_diagram_tab(index)) {
+        const QueryTab& q = query(index);
+        b.str(q.schema[0] ? q.schema : q.label);
+        b.str(" diagram");
+    }
+    return b.len;
 }
 
 }  // namespace rova

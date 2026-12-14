@@ -1168,6 +1168,10 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         [menu addItem:[NSMenuItem separatorItem]];
     }
     [menu addItemWithTitle:@"Reload Diagram" action:@selector(runActiveQuery:) keyEquivalent:@""].target = self;
+    uint64_t generation = 0;
+    if (session.drawn_diagram(active, &generation) != nullptr) {
+        [menu addItemWithTitle:@"Export Diagram…" action:@selector(exportDiagram:) keyEquivalent:@""];
+    }
     return menu;
 }
 

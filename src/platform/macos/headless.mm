@@ -5,7 +5,10 @@
 
 #import "connections.hpp"
 
+#include <mach/mach.h>
+
 #include "app_state.hpp"
+#include "diagram_export.hpp"
 #include "frame.hpp"
 #include "render/hud.hpp"
 
@@ -153,6 +156,15 @@ bool write_png(const char* path, const uint8_t* pixels, uint32_t width, uint32_t
     return ok;
 }
 
+double peak_footprint_mb() {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return static_cast<double>(info.ledger_phys_footprint_peak) / 1048576.0;
+}
+
 void apply_navigation(const Options& options, Session& session) {
     GridView& grid = session.active_grid();
     if (options.cursor_row >= 0) {
@@ -240,6 +252,44 @@ int run_snapshot(const Options& options) {
             fprintf(stderr, "rova: %.*s\n", static_cast<int>(message.len), message.ptr);
             return 1;
         }
+        return 0;
+    }
+}
+
+int run_export(const Options& options) {
+    @autoreleasepool {
+        ErExportFormat format = ErExportFormat::Png;
+        if (!er_format_of_path(options.export_path, &format)) {
+            fprintf(stderr, "rova: --export writes .png, .jpg, .jpeg, .svg or .pdf files\n");
+            return 2;
+        }
+        if (!prepare(options)) {
+            return 1;
+        }
+        Session& session = app().session;
+        uint64_t generation = 0;
+        const ErDiagram* diagram = session.drawn_diagram(session.active(), &generation);
+        if (diagram == nullptr) {
+            const StrView why = session.workspace_chrome().placeholder;
+            fprintf(stderr, "rova: %.*s\n", static_cast<int>(why.len), why.len ? why.ptr : "no diagram to export");
+            return 1;
+        }
+        char title[320];
+        const uint32_t title_len = session.diagram_title(session.active(), title, sizeof(title));
+        const ErImageSize size = options.export_size_set ? options.export_size : er_default_image_size(*diagram);
+        const double before_mb = process_footprint_mb();
+        char error[256];
+        const uint64_t start = monotonic_ns();
+        if (!write_diagram_file(options.export_path, *diagram, format, size, options.export_theme,
+                                StrView{title, title_len}, error, sizeof(error))) {
+            fprintf(stderr, "rova: %s\n", error);
+            return 1;
+        }
+        const double ms = static_cast<double>(monotonic_ns() - start) / 1e6;
+        char plan[160];
+        er_describe_plan(plan, sizeof(plan), format, er_export_plan(*diagram, format, size));
+        printf("export %s %s in %.0f ms, footprint %.1f MB before, %.1f MB after, %.1f MB at most\n",
+               options.export_path, plan, ms, before_mb, process_footprint_mb(), peak_footprint_mb());
         return 0;
     }
 }

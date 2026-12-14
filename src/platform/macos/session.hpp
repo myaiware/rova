@@ -87,6 +87,9 @@ public:
     // Its table tab, on the connection the sidebar shows; false with a note on another one.
     bool open_diagram_box(uint32_t index, uint32_t box);
     StrView diagram_box_name(uint32_t index, uint32_t box) const;
+    // A pointer from an earlier generation is stale: clearing or drawing the diagram again changes it.
+    const ErDiagram* drawn_diagram(uint32_t index, uint64_t* generation) const;
+    uint32_t diagram_title(uint32_t index, char* out, uint32_t cap) const;
     // Runs the query of a table tab again; a run in flight is stopped first and the new one starts once it ended.
     bool reload_table(uint32_t index);
     // The WHERE condition of a table tab, empty for every row.
@@ -277,6 +280,7 @@ private:
         ErDiagram er_diagram;
         ErView er_view;
         uint32_t er_selected = kNoBox;
+        uint64_t er_generation = 0;
         // The selected table while the diagram is read again.
         char er_kept_schema[256] = {};
         char er_kept_object[256] = {};
