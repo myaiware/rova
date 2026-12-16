@@ -126,6 +126,31 @@ bool EditTarget::assign(SqlDialect dialect, const SchemaModel& model, uint32_t n
     return true;
 }
 
+bool EditTarget::assign_table(SqlDialect dialect, StrView schema, StrView object, const StrView* keys,
+                              uint32_t key_count) {
+    clear();
+    dialect_ = dialect;
+    is_table_ = true;
+    if (!copy_name(dialect == SqlDialect::Sqlite ? StrView{nullptr, 0} : schema, schema_, &schema_len_) ||
+        !copy_name(object, object_, &object_len_)) {
+        reason_ = "The name is too long to edit";
+        return false;
+    }
+    if (key_count > kMaxEditKeyColumns) {
+        reason_ = "The primary key is too large to edit";
+        return false;
+    }
+    for (uint32_t k = 0; k < key_count; ++k) {
+        if (!copy_name(keys[k], keys_[k], &key_len_[k])) {
+            reason_ = "The primary key is too large to edit";
+            return false;
+        }
+    }
+    key_count_ = key_count;
+    assigned_ = true;
+    return true;
+}
+
 void EditTarget::clear() {
     assigned_ = false;
     bound_ = false;
@@ -335,7 +360,9 @@ void edit_note_error(EditResult* out, const EditBatch* batch, int32_t index, con
     }
     const int len = static_cast<int>(n < sizeof out->message ? n : sizeof out->message - 1);
     int written = 0;
-    if (batch != nullptr && index >= 0 && static_cast<uint32_t>(index) < batch->count) {
+    if (batch != nullptr && batch->schema_change) {
+        written = snprintf(out->message, sizeof out->message, "Nothing changed: %.*s", len, text);
+    } else if (batch != nullptr && index >= 0 && static_cast<uint32_t>(index) < batch->count) {
         written = snprintf(out->message, sizeof out->message, "Nothing applied, row %llu: %.*s",
                            static_cast<unsigned long long>(batch->statements[index].row) + 1, len, text);
     } else {
@@ -353,6 +380,18 @@ void edit_note_commit_lost(EditResult* out, const char* text) {
     const int len = static_cast<int>(n < sizeof out->message ? n : sizeof out->message - 1);
     const int written = snprintf(out->message, sizeof out->message,
                                  "Connection lost during COMMIT, the changes may have been applied: %.*s", len, text);
+    end_at_character(out->message, written, sizeof out->message);
+}
+
+void edit_note_change_lost(EditResult* out, const char* text) {
+    out->failed = -1;
+    size_t n = strlen(text);
+    while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ')) {
+        --n;
+    }
+    const int len = static_cast<int>(n < sizeof out->message ? n : sizeof out->message - 1);
+    const int written = snprintf(out->message, sizeof out->message,
+                                 "Connection lost, the change may have been applied: %.*s", len, text);
     end_at_character(out->message, written, sizeof out->message);
 }
 

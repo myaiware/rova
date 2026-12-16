@@ -1114,7 +1114,7 @@ void MysqlSession::run_apply() {
         if (state == LoadState::Cancelled) {
             edit_result_.cancelled = true;
         } else {
-            edit_note_error(&edit_result_, nullptr, -1, err);
+            edit_note_error(&edit_result_, batch_, -1, err);
         }
     } else {
         MYSQL* m = static_cast<MYSQL*>(handle_);
