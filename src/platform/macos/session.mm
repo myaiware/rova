@@ -1090,7 +1090,8 @@ bool Session::refresh() {
             changed = true;
         }
         if (q.ran && q.finished_ns == 0 && !query_running(index)) {
-            q.finished_ns = now;
+            // An apply finished above may have started a reload that is already over.
+            q.finished_ns = q.started_ns > now ? monotonic_ns() : now;
             q.note[0] = 0;
         }
         if (q.diagram && q.finished_ns != 0 && !q.rerun &&
@@ -1109,7 +1110,8 @@ bool Session::refresh() {
         }
     }
     Text next;
-    build_text(&next, now);
+    // Runs started during this refresh began after `now`.
+    build_text(&next, monotonic_ns());
     bool text_changed = next.status_len != status_len_ || memcmp(next.status, status_, next.status_len) != 0 ||
                         next.placeholder_len != placeholder_len_ ||
                         memcmp(next.placeholder, placeholder_, next.placeholder_len) != 0;
@@ -2713,7 +2715,8 @@ void Session::finish_design(uint32_t index) {
     run_table(index);
     q.created = true;
     if (same_connection(q)) {
-        reload_schema_selecting(dialect == SqlDialect::Sqlite ? StrView{"main", 4} : schema,
+        // The SQLite tree is flat, so its objects have no schema to match.
+        reload_schema_selecting(dialect == SqlDialect::Sqlite ? StrView{"", 0} : schema,
                                 StrView{q.object, static_cast<uint32_t>(strlen(q.object))});
     }
 }

@@ -873,6 +873,7 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         const char* utf8 = value.UTF8String ?: "";
         const NSUInteger len = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         session.edit_cell(_cellTab, _cellRow, _cellCol, StrView{utf8, static_cast<uint32_t>(len)}, false);
+        [self syncDesignPreview];
     }
     const bool focused = _cellField.currentEditor != nil;
     _cellField.hidden = YES;
@@ -939,6 +940,8 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         // A created table turns its designer tab into a table tab.
         if (session.is_designer_tab(session.active()) != _designShown) {
             [self syncWorkspace];
+        } else if (_designShown) {
+            [self syncDesignPreview];
         }
         uint32_t closed = 0;
         bool any_closed = false;

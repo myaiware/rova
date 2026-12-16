@@ -4209,6 +4209,18 @@ static void addDesign(void) {
         expect(session.is_table_tab(active) && !session.is_designer_tab(active) &&
                    [workspaceStatus() containsString:@"table created"] && !menuEnabled(@"Query", @"Apply Changes"),
                [@"the designer became the table tab: " stringByAppendingString:workspaceStatus()]);
+        NSString* status = workspaceStatus();
+        const NSRange unit = [status rangeOfString:@" s · table created"];
+        const NSRange dot = unit.location == NSNotFound
+                                ? unit
+                                : [status rangeOfString:@" · " options:NSBackwardsSearch
+                                                  range:NSMakeRange(0, unit.location)];
+        const double seconds =
+            dot.location == NSNotFound
+                ? -1
+                : [status substringWithRange:NSMakeRange(NSMaxRange(dot), unit.location - NSMaxRange(dot))].doubleValue;
+        expect(seconds >= 0 && seconds < 60,
+               [@"the reload the create started shows a sane time: " stringByAppendingString:status]);
         expect([fileRows(path, itemSql) isEqualToString:kItemSql],
                [@"the file holds the table as the preview showed it: " stringByAppendingString:fileRows(path, itemSql)]);
         return YES;
