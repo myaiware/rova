@@ -3,8 +3,10 @@
 #include "core/edit_set.hpp"
 #include "core/er_model.hpp"
 #include "core/schema_model.hpp"
+#include "core/table_design.hpp"
 #include "core/table_store.hpp"
 #include "db/catalog.hpp"
+#include "db/ddl.hpp"
 #include "db/edit_sql.hpp"
 #include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
@@ -38,6 +40,17 @@ enum class TxCommand : uint8_t { Begin, Commit, Rollback };
 enum class CommitState : uint8_t { None, Running, Done, Failed };
 enum class DiagramStage : uint8_t { None, Objects, Keys, Ready };
 
+// The grid columns of a designer tab; Comment only where the engine keeps column comments.
+enum DesignGridColumn : uint32_t {
+    kDesignName,
+    kDesignType,
+    kDesignNotNull,
+    kDesignDefault,
+    kDesignKey,
+    kDesignAutoIncrement,
+    kDesignComment,
+};
+
 struct Tab {
     TableStore store;
     GridView grid;
@@ -65,8 +78,32 @@ public:
     int32_t open_table_tab(uint32_t node);
     bool is_table_tab(uint32_t index) const { return is_query_tab(index) && query(index).table; }
     bool has_editor(uint32_t index) const {
-        return is_query_tab(index) && !query(index).table && !query(index).diagram;
+        return is_query_tab(index) && !query(index).table && !query(index).diagram && !query(index).designer;
     }
+    // A new table of the schema of a node of schema() (the home schema for kNoNode, the file on SQLite) in a tab of its
+    // own: its columns in the grid, the statements that create it in a preview, run on its own connection by Apply
+    // Changes. Once created, the tab shows the table's rows. Its index, or -1 with error() set.
+    int32_t open_designer_tab(uint32_t node);
+    bool is_designer_tab(uint32_t index) const { return is_query_tab(index) && query(index).designer; }
+    // The editor's area holds the SQL editor of a query tab and the preview of a designer tab.
+    bool has_editor_area(uint32_t index) const { return has_editor(index) || is_designer_tab(index); }
+    // Not Null, Key and Auto Increment toggle instead of taking text.
+    bool design_toggles(uint32_t index, uint32_t col) const;
+    bool toggle_design_cell(uint32_t index, uint64_t row, uint32_t col);
+    bool set_design_name(uint32_t index, StrView name);
+    StrView design_name(uint32_t index) const;
+    // A column at row `at` (the end for the row count); its row, or -1 with a note.
+    int64_t insert_design_column(uint32_t index, uint64_t at);
+    bool remove_design_column(uint32_t index, uint64_t row);
+    // Moves a column one row up (-1) or down (1) with the cursor.
+    bool move_design_column(uint32_t index, uint64_t row, int direction);
+    // The statements Apply Changes runs, or a line saying why it cannot; revision changes with the text.
+    StrView design_preview(uint32_t index, uint64_t* revision) const;
+    // Apply Changes and Discard Changes of a table or designer tab.
+    bool can_apply(uint32_t index) const;
+    bool can_discard(uint32_t index) const;
+    // Changed designer tabs, which tabs_with_pending_edits() counts too.
+    uint32_t tabs_with_pending_designs() const;
     // The tables and foreign keys of the schema of a node of schema() in a tab of its own, read on its own
     // connection; the home schema for kNoNode, the whole database on SQLite. Selects the tab that already shows it on
     // this connection. Its index, or -1 with error() set.
@@ -119,7 +156,11 @@ public:
     // Writes the edits of a table tab in one transaction on its connection, then loads the rows again. A failed
     // or stopped apply rolls back and keeps the edits.
     bool apply_edits(uint32_t index);
-    bool applying_edits(uint32_t index) const { return is_table_tab(index) && query(index).applying; }
+    bool applying_edits(uint32_t index) const {
+        return (is_table_tab(index) || is_designer_tab(index)) && query(index).applying;
+    }
+    // Designer tabs creating their table, which tabs_applying_edits() counts too.
+    uint32_t tabs_applying_designs() const;
     // The edits the grid of a table tab draws, null for other tabs.
     const EditSet* edits_of(uint32_t index) const { return is_table_tab(index) ? &query(index).edits : nullptr; }
     // Refused while the tab runs; a query never cancels the one before it.
@@ -238,6 +279,9 @@ private:
     struct QueryTab {
         // An apply's worker reads these until the session below joins it, so they are destroyed after it.
         EditSet edits;
+        // A designer tab's columns and its preview, both used only on the main thread.
+        TableDesign design;
+        Arena preview;
         // A diagram tab's worker writes the objects, then the foreign keys, into these.
         TableStore objects;
         TableStore keys;
@@ -284,6 +328,13 @@ private:
         // The selected table while the diagram is read again.
         char er_kept_schema[256] = {};
         char er_kept_object[256] = {};
+        // A designer tab creates a table in schema; created marks the table tab it became until it runs again.
+        bool designer = false;
+        bool design_changed = false;
+        bool created = false;
+        uint64_t preview_revision = 0;
+        StrView preview_text = {"", 0};
+        char design_problem[kDesignProblemCap] = {};
     };
 
     bool load_current();
@@ -322,6 +373,13 @@ private:
     static bool running_of(const QueryTab& q);
     static const EditResult& edit_result_of(const QueryTab& q);
     void finish_apply(uint32_t index);
+    void design_edited(uint32_t index, bool rows_changed, uint64_t cursor_row);
+    void rebuild_design_rows(uint32_t index, uint64_t cursor_row);
+    void rebuild_design_preview(uint32_t index);
+    bool design_frozen(uint32_t index);
+    bool apply_design(uint32_t index);
+    void finish_design(uint32_t index);
+    void reload_schema_selecting(StrView schema, StrView name);
     void close_finished_commits();
     bool commit_went_through(uint32_t index) const;
     struct Text;

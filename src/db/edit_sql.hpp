@@ -19,6 +19,8 @@ class EditTarget {
 public:
     // A view or a table without a primary key is accepted here and refused by bind_result.
     bool assign(SqlDialect dialect, const SchemaModel& model, uint32_t node);
+    // A table by name, with its primary key columns in key order.
+    bool assign_table(SqlDialect dialect, StrView schema, StrView object, const StrView* keys, uint32_t key_count);
     void clear();
     // False, with reason(), for a view, no primary key, or a key column the result lacks or holds twice.
     bool bind_result(const TableStore& result);
@@ -71,6 +73,8 @@ struct EditBatch {
     const EditStatement* statements = nullptr;
     uint32_t count = 0;
     const char* error = "";
+    // DDL: no statement has to change one row, and a failure names no row.
+    bool schema_change = false;
 };
 
 // Resets batch first. False, with out->error, when the edits cannot form a batch.
@@ -89,11 +93,14 @@ namespace detail {
 
 enum class EditExec : uint8_t { Ok, Error, Cancelled, Lost };
 
-// The message says nothing was applied and names the row of statement index, when batch has one.
+// The message says nothing was applied and names the row of statement index, when batch has one; a schema change
+// says nothing changed.
 void edit_note_error(EditResult* out, const EditBatch* batch, int32_t index, const char* text);
 void edit_note_count(EditResult* out, const EditBatch& batch, uint32_t index, int64_t count);
 // The server may have committed before the connection dropped.
 void edit_note_commit_lost(EditResult* out, const char* text);
+// MySQL commits DDL on its own, so a statement cut off by a lost connection may have taken effect.
+void edit_note_change_lost(EditResult* out, const char* text);
 
 // A command ignores the cancel flag, so a rollback always runs.
 template <class Engine>
@@ -108,7 +115,7 @@ void run_edit_batch(const EditBatch& batch, Engine& engine, EditResult* out) {
     if (r != EditExec::Ok) {
         out->cancelled = r == EditExec::Cancelled;
         if (r != EditExec::Cancelled) {
-            edit_note_error(out, nullptr, -1, err);
+            edit_note_error(out, &batch, -1, err);
         }
         return;
     }
@@ -122,7 +129,7 @@ void run_edit_batch(const EditBatch& batch, Engine& engine, EditResult* out) {
         int64_t count = -1;
         r = engine.update(batch.statements[i], &count, err, sizeof err);
         if (r == EditExec::Ok) {
-            if (count != 1) {
+            if (count != 1 && !batch.schema_change) {
                 edit_note_count(out, batch, i, count);
                 ok = false;
             }
@@ -130,7 +137,11 @@ void run_edit_batch(const EditBatch& batch, Engine& engine, EditResult* out) {
             out->cancelled = true;
             ok = false;
         } else {
-            edit_note_error(out, &batch, static_cast<int32_t>(i), err);
+            if (r == EditExec::Lost && batch.schema_change && batch.dialect == SqlDialect::Mysql) {
+                edit_note_change_lost(out, err);
+            } else {
+                edit_note_error(out, &batch, static_cast<int32_t>(i), err);
+            }
             ok = false;
             if (r == EditExec::Lost) {
                 return;
@@ -155,7 +166,7 @@ void run_edit_batch(const EditBatch& batch, Engine& engine, EditResult* out) {
         if (r == EditExec::Cancelled) {
             out->cancelled = true;
         } else {
-            edit_note_error(out, nullptr, -1, err);
+            edit_note_error(out, &batch, -1, err);
         }
     }
     engine.command("ROLLBACK", err, sizeof err);

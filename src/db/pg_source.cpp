@@ -719,7 +719,7 @@ void PgSession::run_apply() {
     PGconn* conn = static_cast<PGconn*>(connect_for_run(err, sizeof err, &state));
     if (conn == nullptr) {
         if (state != LoadState::Cancelled) {
-            edit_note_error(&edit_result_, nullptr, -1, err);
+            edit_note_error(&edit_result_, batch_, -1, err);
         } else {
             edit_result_.cancelled = true;
         }

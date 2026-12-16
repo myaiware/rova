@@ -2,10 +2,12 @@
 #include "core/edit_set.hpp"
 #include "core/er_model.hpp"
 #include "core/schema_model.hpp"
+#include "core/table_design.hpp"
 #include "core/table_store.hpp"
 #include "core/text.h"
 #include "db/catalog.hpp"
 #include "db/connection_url.hpp"
+#include "db/ddl.hpp"
 #include "db/edit_sql.hpp"
 #include "db/mysql_session.hpp"
 #include "db/mysql_source.hpp"
@@ -3460,6 +3462,538 @@ static void test_edit_mysql() {
     other.close();
 }
 
+static void test_table_design() {
+    TableDesign d;
+    CHECK(!d.ready() && !d.set_name(sv("x")));
+    CHECK(d.reset(sv("bigint"), true) && d.ready() && d.column_count() == 1);
+    const DesignColumn& id = d.column(0);
+    CHECK(eq(id.name, "id") && eq(id.type, "bigint") && id.key == 1 && id.not_null && id.auto_increment);
+    CHECK(id.name.ptr[id.name.len] == '\0' && d.name().len == 0 && d.key_count() == 1 && d.key_column(1) == 0);
+    const uint64_t before = d.revision();
+    CHECK(!d.set_name(StrView{"a\0b", 3}) && d.refusal() == DesignRefusal::NulByte && d.revision() == before);
+    CHECK(d.set_name(sv("orders")) && eq(d.name(), "orders") && d.refusal() == DesignRefusal::None);
+    CHECK(d.revision() > before);
+    CHECK(d.insert_column(1, sv("text")) && d.column_count() == 2);
+    CHECK(d.column(1).name.len == 0 && eq(d.column(1).type, "text") && d.column(1).key == 0 && !d.column(1).not_null);
+    CHECK(d.set_text(1, DesignText::Name, sv("b")) && d.set_text(1, DesignText::Default, sv("'x'")));
+    CHECK(d.set_text(1, DesignText::Comment, sv("note")) && eq(d.column(1).comment, "note"));
+    CHECK(!d.set_text(2, DesignText::Name, sv("c")) && !d.set_text(1, DesignText::Type, StrView{"\0", 1}));
+    CHECK(eq(d.column(1).type, "text"));
+    d.toggle_key(1);
+    CHECK(d.column(1).key == 2 && d.column(1).not_null && d.key_count() == 2 && d.key_column(2) == 1);
+    d.toggle_key(0);
+    CHECK(d.column(0).key == 0 && d.column(1).key == 1 && d.key_column(1) == 1 && d.key_column(2) == 2);
+    d.toggle_key(0);
+    CHECK(d.column(0).key == 2 && d.key_column(2) == 0);
+    CHECK(d.insert_column(0, sv("int")) && d.set_text(0, DesignText::Name, sv("a")));
+    CHECK(eq(d.column(0).name, "a") && eq(d.column(1).name, "id") && eq(d.column(2).name, "b"));
+    CHECK(d.move_column(0, 2) && eq(d.column(0).name, "id") && eq(d.column(1).name, "b") && eq(d.column(2).name, "a"));
+    CHECK(d.move_column(2, 0) && eq(d.column(0).name, "a") && eq(d.column(2).name, "b"));
+    CHECK(!d.move_column(3, 0) && d.move_column(1, 1));
+    CHECK(d.column(1).key == 2 && d.column(2).key == 1);
+    CHECK(d.remove_column(2) && d.column_count() == 2 && d.column(1).key == 1 && d.key_count() == 1);
+    CHECK(!d.remove_column(2));
+    d.toggle_not_null(0);
+    CHECK(d.column(0).not_null);
+    d.toggle_auto_increment(0);
+    CHECK(d.column(0).auto_increment && d.column(0).not_null);
+    d.toggle_not_null(0);
+    d.toggle_auto_increment(0);
+    CHECK(!d.column(0).auto_increment && !d.column(0).not_null);
+    while (d.column_count() < kMaxDesignColumns) {
+        if (!d.insert_column(d.column_count(), sv("int"))) {
+            break;
+        }
+    }
+    CHECK(d.column_count() == kMaxDesignColumns && !d.insert_column(0, sv("int")));
+    CHECK(!d.insert_column(kMaxDesignColumns + 1, sv("int")));
+    CHECK(d.reset(sv("INTEGER"), false) && d.column_count() == 1 && !d.column(0).auto_increment && d.name().len == 0);
+    d.release();
+    CHECK(!d.ready() && d.column_count() == 0);
+}
+
+// orders-like design: id key and auto increment with a comment, a NOT NULL column with a default, a plain one.
+static void fill_design(TableDesign& d, SqlDialect dialect, const char* name, const char* text_type) {
+    CHECK(d.reset(design_id_type(dialect), true) && d.set_name(sv(name)));
+    CHECK(d.set_text(0, DesignText::Comment, sv("it's a \\ path")));
+    CHECK(d.insert_column(1, sv(text_type)) && d.set_text(1, DesignText::Name, sv("na\"me")));
+    CHECK(d.set_text(1, DesignText::Default, sv("  'x'  ")));
+    d.toggle_not_null(1);
+    CHECK(d.insert_column(2, sv("int")) && d.set_text(2, DesignText::Name, sv("n")) &&
+          d.set_text(2, DesignText::Default, sv("0")));
+}
+
+static bool problem_is(SqlDialect dialect, StrView schema, const TableDesign& d, Arena& arena, const char* want) {
+    EditBatch batch;
+    char problem[kDesignProblemCap];
+    const bool built = build_create_table(dialect, schema, d, arena, &batch, problem, sizeof problem);
+    if (built || std::strcmp(problem, want) != 0) {
+        std::printf("  problem: built %d, got \"%s\", want \"%s\"\n", built ? 1 : 0, problem, want);
+        return false;
+    }
+    return batch.count == 0 && batch.statements == nullptr;
+}
+
+static bool builds(SqlDialect dialect, StrView schema, const TableDesign& d, Arena& arena) {
+    EditBatch batch;
+    char problem[kDesignProblemCap];
+    const bool built = build_create_table(dialect, schema, d, arena, &batch, problem, sizeof problem);
+    if (!built) {
+        std::printf("  build failed: %s\n", problem);
+    }
+    return built;
+}
+
+static void test_ddl() {
+    Arena arena;
+    TableDesign d;
+    EditBatch batch;
+    char problem[kDesignProblemCap];
+
+    fill_design(d, SqlDialect::Postgres, "o\"r", "text");
+    CHECK(build_create_table(SqlDialect::Postgres, sv("s\"x"), d, arena, &batch, problem, sizeof problem));
+    CHECK(batch.schema_change && batch.dialect == SqlDialect::Postgres && batch.count == 2 && problem[0] == '\0');
+    CHECK(eq(batch.statements[0].sql, "CREATE TABLE \"s\"\"x\".\"o\"\"r\" (\n"
+                                      "  \"id\" bigint NOT NULL GENERATED BY DEFAULT AS IDENTITY,\n"
+                                      "  \"na\"\"me\" text NOT NULL DEFAULT 'x',\n"
+                                      "  \"n\" int DEFAULT 0,\n"
+                                      "  PRIMARY KEY (\"id\")\n"
+                                      ")"));
+    CHECK(eq(batch.statements[1].sql, "COMMENT ON COLUMN \"s\"\"x\".\"o\"\"r\".\"id\" IS E'it''s a \\\\ path'"));
+    CHECK(batch.statements[0].param_count == 0 && batch.statements[1].param_count == 0);
+    CHECK(batch.statements[0].sql.ptr[batch.statements[0].sql.len] == '\0');
+    CHECK(d.set_text(0, DesignText::Comment, sv("plain 'one'")));
+    CHECK(build_create_table(SqlDialect::Postgres, sv("public"), d, arena, &batch, problem, sizeof problem));
+    CHECK(eq(batch.statements[1].sql, "COMMENT ON COLUMN \"public\".\"o\"\"r\".\"id\" IS 'plain ''one'''"));
+    StrView text{};
+    CHECK(format_batch_sql(batch, arena, &text));
+    CHECK(eq(text, "CREATE TABLE \"public\".\"o\"\"r\" (\n"
+                   "  \"id\" bigint NOT NULL GENERATED BY DEFAULT AS IDENTITY,\n"
+                   "  \"na\"\"me\" text NOT NULL DEFAULT 'x',\n"
+                   "  \"n\" int DEFAULT 0,\n"
+                   "  PRIMARY KEY (\"id\")\n"
+                   ");\n"
+                   "COMMENT ON COLUMN \"public\".\"o\"\"r\".\"id\" IS 'plain ''one''';\n"));
+
+    fill_design(d, SqlDialect::Mysql, "o`r", "varchar(20)");
+    CHECK(build_create_table(SqlDialect::Mysql, sv("s`x"), d, arena, &batch, problem, sizeof problem));
+    CHECK(batch.count == 1 && batch.statements[0].param_count == 1);
+    CHECK(eq_bytes(batch.statements[0].sql,
+                   "CREATE TABLE `s``x`.`o``r` (\n"
+                   "  `id` bigint NOT NULL AUTO_INCREMENT COMMENT \0,\n"
+                   "  `na\"me` varchar(20) NOT NULL DEFAULT 'x',\n"
+                   "  `n` int DEFAULT 0,\n"
+                   "  PRIMARY KEY (`id`)\n"
+                   ")",
+                   batch.statements[0].sql.len));
+    const EditParam& comment = batch.statements[0].params[0];
+    CHECK(eq(StrView{comment.ptr, comment.len}, "it's a \\ path") && comment.ptr[comment.len] == '\0');
+    CHECK(comment.kind == CellKind::Text && comment.ptr != d.column(0).comment.ptr);
+    CHECK(format_batch_sql(batch, arena, &text));
+    CHECK(eq(text, "CREATE TABLE `s``x`.`o``r` (\n"
+                   "  `id` bigint NOT NULL AUTO_INCREMENT COMMENT 'it''s a \\\\ path',\n"
+                   "  `na\"me` varchar(20) NOT NULL DEFAULT 'x',\n"
+                   "  `n` int DEFAULT 0,\n"
+                   "  PRIMARY KEY (`id`)\n"
+                   ");\n"));
+
+    fill_design(d, SqlDialect::Sqlite, "o\"r", "TEXT");
+    CHECK(build_create_table(SqlDialect::Sqlite, sv("ignored"), d, arena, &batch, problem, sizeof problem));
+    CHECK(batch.count == 1 && batch.statements[0].param_count == 0);
+    CHECK(eq(batch.statements[0].sql, "CREATE TABLE \"o\"\"r\" (\n"
+                                      "  \"id\" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,\n"
+                                      "  \"na\"\"me\" TEXT NOT NULL DEFAULT 'x',\n"
+                                      "  \"n\" int DEFAULT 0\n"
+                                      ")"));
+    d.toggle_auto_increment(0);
+    d.toggle_key(2);
+    CHECK(build_create_table(SqlDialect::Sqlite, sv(""), d, arena, &batch, problem, sizeof problem));
+    CHECK(eq(batch.statements[0].sql, "CREATE TABLE \"o\"\"r\" (\n"
+                                      "  \"id\" INTEGER NOT NULL,\n"
+                                      "  \"na\"\"me\" TEXT NOT NULL DEFAULT 'x',\n"
+                                      "  \"n\" int NOT NULL DEFAULT 0,\n"
+                                      "  PRIMARY KEY (\"id\", \"n\")\n"
+                                      ")"));
+    d.toggle_auto_increment(0);
+    CHECK(problem_is(SqlDialect::Sqlite, sv(""), d, arena,
+                     "Column id can auto increment only as the only key column, of type INTEGER"));
+    d.toggle_key(2);
+    CHECK(builds(SqlDialect::Sqlite, sv(""), d, arena));
+    CHECK(d.set_text(0, DesignText::Type, sv("int")));
+    CHECK(problem_is(SqlDialect::Sqlite, sv(""), d, arena,
+                     "Column id can auto increment only as the only key column, of type INTEGER"));
+    CHECK(d.set_text(0, DesignText::Type, sv(" integer ")) && builds(SqlDialect::Sqlite, sv(""), d, arena));
+    CHECK(d.set_text(2, DesignText::Type, sv("")));
+    CHECK(build_create_table(SqlDialect::Sqlite, sv(""), d, arena, &batch, problem, sizeof problem));
+    CHECK(eq(batch.statements[0].sql, "CREATE TABLE \"o\"\"r\" (\n"
+                                      "  \"id\" integer NOT NULL PRIMARY KEY AUTOINCREMENT,\n"
+                                      "  \"na\"\"me\" TEXT NOT NULL DEFAULT 'x',\n"
+                                      "  \"n\" NOT NULL DEFAULT 0\n"
+                                      ")"));
+
+    fill_design(d, SqlDialect::Postgres, "t", "text");
+    CHECK(problem_is(SqlDialect::Postgres, sv(""), d, arena, "There is no schema for the table"));
+    CHECK(d.set_name(sv("")) && problem_is(SqlDialect::Postgres, sv("s"), d, arena, "Name the table"));
+    char longname[80];
+    std::memset(longname, 'n', 64);
+    longname[64] = '\0';
+    CHECK(d.set_name(sv(longname)) &&
+          problem_is(SqlDialect::Postgres, sv("s"), d, arena, "The name is longer than the 63 bytes PostgreSQL keeps"));
+    CHECK(builds(SqlDialect::Mysql, sv("s"), d, arena));
+    longname[63] = '\0';
+    CHECK(d.set_name(sv(longname)) && builds(SqlDialect::Postgres, sv("s"), d, arena));
+    CHECK(d.set_name(sv("t")) && d.set_text(2, DesignText::Name, sv("")));
+    CHECK(problem_is(SqlDialect::Postgres, sv("s"), d, arena, "Column 3 has no name"));
+    CHECK(d.set_text(2, DesignText::Name, sv("N")) && builds(SqlDialect::Postgres, sv("s"), d, arena));
+    CHECK(d.set_text(2, DesignText::Name, sv("NA\"ME")) && builds(SqlDialect::Postgres, sv("s"), d, arena));
+    CHECK(problem_is(SqlDialect::Mysql, sv("s"), d, arena, "Column NA\"ME appears twice"));
+    CHECK(problem_is(SqlDialect::Sqlite, sv(""), d, arena, "Column NA\"ME appears twice"));
+    CHECK(d.set_text(2, DesignText::Name, sv("n")) && d.set_text(2, DesignText::Type, sv("  ")));
+    CHECK(problem_is(SqlDialect::Postgres, sv("s"), d, arena, "Column n has no type"));
+    CHECK(problem_is(SqlDialect::Mysql, sv("s"), d, arena, "Column n has no type"));
+    CHECK(d.set_text(2, DesignText::Type, sv("int")));
+    d.toggle_auto_increment(2);
+    CHECK(builds(SqlDialect::Postgres, sv("s"), d, arena));
+    CHECK(problem_is(SqlDialect::Mysql, sv("s"), d, arena, "Only one column can auto increment"));
+    d.toggle_auto_increment(0);
+    CHECK(problem_is(SqlDialect::Mysql, sv("s"), d, arena, "Column n must be in the key to auto increment"));
+    d.toggle_key(2);
+    CHECK(builds(SqlDialect::Mysql, sv("s"), d, arena));
+    CHECK(d.remove_column(2) && d.remove_column(1) && d.remove_column(0) && d.column_count() == 0);
+    CHECK(problem_is(SqlDialect::Postgres, sv("s"), d, arena, "Add a column"));
+    char longcol[300];
+    std::memset(longcol, 'c', 299);
+    longcol[299] = '\0';
+    CHECK(d.insert_column(0, sv("int")) && d.set_text(0, DesignText::Name, sv(longcol)));
+    char want[128];
+    std::snprintf(want, sizeof want, "Column %.48s\xE2\x80\xA6 has a name that is too long", longcol);
+    CHECK(problem_is(SqlDialect::Mysql, sv("s"), d, arena, want));
+
+    struct Fragment {
+        SqlDialect dialect;
+        DesignText field;
+        const char* text;
+        const char* problem;
+    };
+    const Fragment fragments[] = {
+        {SqlDialect::Postgres, DesignText::Type, "int; DROP TABLE x", "Column v has a type with a semicolon"},
+        {SqlDialect::Mysql, DesignText::Type, "int; DROP TABLE x", "Column v has a type with a semicolon"},
+        {SqlDialect::Sqlite, DesignText::Default, "1; DROP TABLE x", "Column v has a default with a semicolon"},
+        {SqlDialect::Postgres, DesignText::Default, "'a;b'", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "0 -- note", "Column v has a default with a comment"},
+        {SqlDialect::Mysql, DesignText::Default, "0 # note", "Column v has a default with a comment"},
+        {SqlDialect::Sqlite, DesignText::Default, "0 /* x */", "Column v has a default with a comment"},
+        {SqlDialect::Sqlite, DesignText::Default, "0 /* x", "Column v has a default with a comment"},
+        {SqlDialect::Postgres, DesignText::Default, "'abc", "Column v has a default with an unclosed quote"},
+        {SqlDialect::Postgres, DesignText::Type, "\"my type", "Column v has a type with an unclosed quote"},
+        {SqlDialect::Mysql, DesignText::Default, "'it\\'s'", nullptr},
+        {SqlDialect::Mysql, DesignText::Default, "'it\\'", "Column v has a default with an unclosed quote"},
+        {SqlDialect::Postgres, DesignText::Default, "$$a;b$$", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "$$abc", "Column v has a default with an unclosed quote"},
+        {SqlDialect::Postgres, DesignText::Default, "E'a\\'b'", nullptr},
+        {SqlDialect::Postgres, DesignText::Type, "varchar(10", "Column v has a type with unbalanced parentheses"},
+        {SqlDialect::Mysql, DesignText::Default, "(1))", "Column v has a default with unbalanced parentheses"},
+        {SqlDialect::Mysql, DesignText::Default, ")(", "Column v has a default with unbalanced parentheses"},
+        {SqlDialect::Mysql, DesignText::Default, "(uuid())", nullptr},
+        {SqlDialect::Postgres, DesignText::Type, "numeric(10, 2)", nullptr},
+        {SqlDialect::Sqlite, DesignText::Type, "[weird type", "Column v has a type with an unclosed quote"},
+        {SqlDialect::Postgres, DesignText::Type, "int, other int", "Column v has a type with a comma outside parentheses"},
+        {SqlDialect::Sqlite, DesignText::Type, "int,x", "Column v has a type with a comma outside parentheses"},
+        {SqlDialect::Mysql, DesignText::Default, "1, x int", "Column v has a default with a comma outside parentheses"},
+        {SqlDialect::Mysql, DesignText::Type, "enum('a', 'b')", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "'a,b'", nullptr},
+        {SqlDialect::Sqlite, DesignText::Default, "(1, 2)", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "ARRAY[1, 2]", nullptr},
+        {SqlDialect::Postgres, DesignText::Type, "int[]", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "ARRAY[1, 2", "Column v has a default with unbalanced parentheses"},
+        {SqlDialect::Postgres, DesignText::Default, "1], [2", "Column v has a default with unbalanced parentheses"},
+    };
+    for (const Fragment& f : fragments) {
+        CHECK(d.reset(design_id_type(f.dialect), false) && d.set_name(sv("t")));
+        CHECK(d.insert_column(1, sv("int")) && d.set_text(1, DesignText::Name, sv("v")) &&
+              d.set_text(1, f.field, sv(f.text)));
+        if (f.problem == nullptr) {
+            CHECK(builds(f.dialect, sv("s"), d, arena));
+        } else {
+            CHECK(problem_is(f.dialect, sv("s"), d, arena, f.problem));
+        }
+    }
+    d.release();
+    arena.release();
+}
+
+static void test_schema_change_batch() {
+    using detail::EditExec;
+    constexpr EditExec Ok = EditExec::Ok;
+    constexpr EditExec Error = EditExec::Error;
+    constexpr EditExec Lost = EditExec::Lost;
+    const EditStatement statements[2] = {{sv("CREATE"), nullptr, 0, 0}, {sv("COMMENT"), nullptr, 0, 0}};
+    EditBatch batch;
+    batch.dialect = SqlDialect::Postgres;
+    batch.statements = statements;
+    batch.count = 2;
+    batch.schema_change = true;
+    const int64_t none[] = {-1, 0};
+    EditResult r;
+    {
+        const EditExec a[] = {Ok, Ok, Ok, Ok};
+        ScriptedEdit e{a, none};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(r.committed && r.applied == 2 && std::strcmp(e.log, "BEGIN UPDATE UPDATE COMMIT ") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Ok, Error, Ok};
+        ScriptedEdit e{a, none};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && r.failed == 1 && std::strcmp(r.message, "Nothing changed: UPDATE failed") == 0 &&
+              std::strcmp(e.log, "BEGIN UPDATE UPDATE ROLLBACK ") == 0);
+    }
+    {
+        const EditExec a[] = {Error};
+        ScriptedEdit e{a, none};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && std::strcmp(r.message, "Nothing changed: BEGIN failed") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Ok, Ok, Error, Ok};
+        ScriptedEdit e{a, none};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && std::strcmp(r.message, "Nothing changed: COMMIT failed") == 0);
+    }
+    {
+        const EditExec a[] = {Ok, Lost};
+        ScriptedEdit e{a, none};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && std::strcmp(r.message, "Nothing changed: UPDATE failed") == 0);
+    }
+    batch.dialect = SqlDialect::Mysql;
+    {
+        const EditExec a[] = {Ok, Lost};
+        ScriptedEdit e{a, none};
+        detail::run_edit_batch(batch, e, &r);
+        CHECK(!r.committed && std::strcmp(r.message, "Connection lost, the change may have been applied: UPDATE failed") == 0 &&
+              std::strcmp(e.log, "BEGIN UPDATE ") == 0);
+    }
+    EditResult plain;
+    EditBatch rows;
+    rows.statements = statements;
+    rows.count = 1;
+    detail::edit_note_error(&plain, &rows, -1, "BEGIN failed");
+    CHECK(std::strcmp(plain.message, "Nothing applied: BEGIN failed") == 0);
+}
+
+struct DesignLive {
+    SqlDialect dialect;
+    const char* text_type;
+    // printf formats taking the table name.
+    const char* exists_sql;
+    const char* comment_sql;
+    // Switches the session to the other way of escaping strings, and back; null when the engine has one.
+    const char* escape_on;
+    const char* escape_off;
+    // A type and a default with commas that stay inside the column, and the default's value as text.
+    const char* list_type;
+    const char* list_default;
+    const char* list_want;
+};
+
+template <class Session>
+static bool table_exists(Session& other, const DesignLive& live, const char* table) {
+    char sql[512];
+    TableStore st;
+    std::snprintf(sql, sizeof sql, live.exists_sql, table);
+    return session_run(other, sql, &st) && st.row_count() == 1 && text_is(st, 0, 0, "1");
+}
+
+template <class Session>
+static bool comment_is(Session& other, const DesignLive& live, const char* table, const char* want) {
+    char sql[512];
+    TableStore st;
+    std::snprintf(sql, sizeof sql, live.comment_sql, table);
+    return session_run(other, sql, &st) && st.row_count() == 1 && text_is(st, 0, 0, want);
+}
+
+template <class Session>
+static void design_live(Session& s, Session& other, const DesignLive& live, StrView schema) {
+    char t1[64];
+    char t2[64];
+    char t3[64];
+    char t4[64];
+    char t5[64];
+    const int pid = static_cast<int>(getpid());
+    std::snprintf(t1, sizeof t1, "rova_design_%d", pid);
+    std::snprintf(t2, sizeof t2, "rova_design_%d_bad", pid);
+    std::snprintf(t3, sizeof t3, "rova_design_%d_undo", pid);
+    std::snprintf(t4, sizeof t4, "rova_design_%d_esc", pid);
+    std::snprintf(t5, sizeof t5, "rova_design_%d_list", pid);
+    char sql[1024];
+    TableStore st;
+    const char* const tables[] = {t1, t2, t3, t4, t5};
+    for (const char* t : tables) {
+        char q[160];
+        uint32_t qlen = 0;
+        CHECK(quote_identifier(live.dialect, sv(t), q, sizeof q, &qlen));
+        std::snprintf(sql, sizeof sql, "DROP TABLE IF EXISTS %s", q);
+        CHECK(session_run(other, sql, &st));
+    }
+    Arena arena;
+    TableDesign d;
+    EditBatch batch;
+    char problem[kDesignProblemCap];
+
+    fill_design(d, live.dialect, t1, live.text_type);
+    CHECK(build_create_table(live.dialect, schema, d, arena, &batch, problem, sizeof problem));
+    CHECK(apply_wait(s, batch) && s.edit_result().committed && s.edit_result().applied == batch.count);
+    CHECK(table_exists(other, live, t1));
+    char q1[160];
+    uint32_t q1len = 0;
+    CHECK(quote_identifier(live.dialect, sv(t1), q1, sizeof q1, &q1len));
+    char qname[32];
+    uint32_t qnamelen = 0;
+    CHECK(quote_identifier(live.dialect, sv("na\"me"), qname, sizeof qname, &qnamelen));
+    std::snprintf(sql, sizeof sql, "INSERT INTO %s (n) VALUES (5)", q1);
+    CHECK(session_run(other, sql, &st) && st.load_state() == LoadState::Done);
+    std::snprintf(sql, sizeof sql, "SELECT id, %s, n FROM %s", qname, q1);
+    CHECK(session_run(other, sql, &st) && st.row_count() == 1 && text_is(st, 0, 0, "1") && text_is(st, 0, 1, "x") &&
+          text_is(st, 0, 2, "5"));
+    std::snprintf(sql, sizeof sql, "INSERT INTO %s (%s) VALUES (NULL)", q1, qname);
+    CHECK(session_run(other, sql, &st) && st.load_state() == LoadState::Failed);
+    if (live.comment_sql != nullptr) {
+        CHECK(comment_is(other, live, t1, "it's a \\ path"));
+    }
+
+    // The same table again fails on the server and changes nothing.
+    CHECK(apply_wait(s, batch) && !s.edit_result().committed && !s.edit_result().cancelled);
+    CHECK(std::strncmp(s.edit_result().message, "Nothing changed: ", 17) == 0);
+    std::snprintf(sql, sizeof sql, "SELECT count(*) FROM %s", q1);
+    CHECK(session_run(other, sql, &st) && text_is(st, 0, 0, "1"));
+
+    CHECK(d.reset(design_id_type(live.dialect), false) && d.set_name(sv(t2)));
+    CHECK(d.insert_column(1, sv("rova_no_such_type")) && d.set_text(1, DesignText::Name, sv("v")));
+    CHECK(d.set_text(1, DesignText::Comment, sv("never")));
+    CHECK(build_create_table(live.dialect, schema, d, arena, &batch, problem, sizeof problem));
+    if (live.dialect == SqlDialect::Sqlite) {
+        // SQLite takes any type name.
+        CHECK(apply_wait(s, batch) && s.edit_result().committed && table_exists(other, live, t2));
+    } else {
+        CHECK(apply_wait(s, batch) && !s.edit_result().committed &&
+              std::strncmp(s.edit_result().message, "Nothing changed: ", 17) == 0);
+        CHECK(!table_exists(other, live, t2));
+    }
+
+    // A failure after the CREATE rolls it back where DDL is transactional; MySQL commits it on its own.
+    CHECK(d.reset(design_id_type(live.dialect), false) && d.set_name(sv(t3)));
+    CHECK(build_create_table(live.dialect, schema, d, arena, &batch, problem, sizeof problem) && batch.count == 1);
+    EditStatement two[2] = {batch.statements[0], {sv("SELECT * FROM rova_no_such_table"), nullptr, 0, 0}};
+    EditBatch failing = batch;
+    failing.statements = two;
+    failing.count = 2;
+    CHECK(apply_wait(s, failing) && !s.edit_result().committed && s.edit_result().failed == 1);
+    CHECK(table_exists(other, live, t3) == (live.dialect == SqlDialect::Mysql));
+
+    if (live.escape_on != nullptr) {
+        CHECK(session_run(s, live.escape_on, &st) && st.load_state() == LoadState::Done);
+        CHECK(d.reset(design_id_type(live.dialect), true) && d.set_name(sv(t4)));
+        CHECK(d.set_text(0, DesignText::Comment, sv("a \\ b 'c' \\'")));
+        CHECK(build_create_table(live.dialect, schema, d, arena, &batch, problem, sizeof problem));
+        CHECK(apply_wait(s, batch) && s.edit_result().committed);
+        CHECK(comment_is(other, live, t4, "a \\ b 'c' \\'"));
+        CHECK(session_run(s, live.escape_off, &st) && st.load_state() == LoadState::Done);
+    }
+
+    CHECK(d.reset(design_id_type(live.dialect), false) && d.set_name(sv(t5)));
+    CHECK(d.insert_column(1, sv(live.list_type)) && d.set_text(1, DesignText::Name, sv("v")) &&
+          d.set_text(1, DesignText::Default, sv(live.list_default)));
+    CHECK(build_create_table(live.dialect, schema, d, arena, &batch, problem, sizeof problem));
+    CHECK(apply_wait(s, batch) && s.edit_result().committed);
+    char q5[160];
+    uint32_t q5len = 0;
+    CHECK(quote_identifier(live.dialect, sv(t5), q5, sizeof q5, &q5len));
+    std::snprintf(sql, sizeof sql, "INSERT INTO %s (id) VALUES (1)", q5);
+    CHECK(session_run(other, sql, &st) && st.load_state() == LoadState::Done);
+    std::snprintf(sql, sizeof sql, "SELECT v FROM %s", q5);
+    CHECK(session_run(other, sql, &st) && st.row_count() == 1 && text_is(st, 0, 0, live.list_want));
+
+    for (const char* t : tables) {
+        char q[160];
+        uint32_t qlen = 0;
+        CHECK(quote_identifier(live.dialect, sv(t), q, sizeof q, &qlen));
+        std::snprintf(sql, sizeof sql, "DROP TABLE IF EXISTS %s", q);
+        CHECK(session_run(other, sql, &st) && st.load_state() == LoadState::Done);
+    }
+    d.release();
+    arena.release();
+}
+
+static void test_design_sqlite() {
+    const char* tmp = std::getenv("TMPDIR");
+    char path[1024];
+    std::snprintf(path, sizeof path, "%s/rova_design_test_%d.db", tmp != nullptr && *tmp != '\0' ? tmp : "/tmp",
+                  static_cast<int>(getpid()));
+    unlink(path);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(path, &db) == SQLITE_OK);
+    sqlite3_close(db);
+    SqliteSession s;
+    SqliteSession other;
+    CHECK(s.open(path) && other.open(path));
+    const DesignLive live = {SqlDialect::Sqlite, "TEXT", "SELECT count(*) FROM sqlite_master WHERE name = '%s'",
+                             nullptr, nullptr, nullptr, "NUMERIC(10, 2)", "(max(1, 3))", "3"};
+    design_live(s, other, live, sv(""));
+    s.close();
+    other.close();
+    unlink(path);
+}
+
+static void test_design_pg() {
+    const char* conninfo = std::getenv("ROVA_TEST_PG_CONNINFO");
+    if (!PgSession::available() || conninfo == nullptr || *conninfo == '\0') {
+        std::printf("pg design: skipped\n");
+        return;
+    }
+    PgSession s;
+    PgSession other;
+    CHECK(s.open(conninfo) && other.open(conninfo));
+    const DesignLive live = {
+        SqlDialect::Postgres, "text",
+        "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'public' AND c.relname = '%s'",
+        "SELECT col_description(('public.' || quote_ident('%s'))::regclass, 1)", "SET standard_conforming_strings = off",
+        "RESET standard_conforming_strings", "int[]", "ARRAY[1, 2]", "{1,2}"};
+    design_live(s, other, live, sv("public"));
+    s.close();
+    other.close();
+}
+
+static void test_design_mysql() {
+    const char* url = std::getenv("ROVA_TEST_MYSQL_URL");
+    if (!MysqlSession::available() || url == nullptr || *url == '\0') {
+        std::printf("mysql design: skipped\n");
+        return;
+    }
+    MysqlSession s;
+    MysqlSession other;
+    TableStore st;
+    CHECK(s.open(url) && other.open(url));
+    CHECK(session_run(other, "SELECT DATABASE()", &st) && st.row_count() == 1);
+    char database[128] = {};
+    const Cell cell = st.cell(0, 0);
+    CHECK(cell.kind != CellKind::Null && cell.text.len < sizeof database);
+    if (cell.kind != CellKind::Null && cell.text.len < sizeof database) {
+        std::memcpy(database, cell.text.ptr, cell.text.len);
+    }
+    const DesignLive live = {
+        SqlDialect::Mysql, "varchar(20)",
+        "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '%s'",
+        "SELECT COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+        "AND TABLE_NAME = '%s' AND COLUMN_NAME = 'id'",
+        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", "SET SESSION sql_mode = DEFAULT",
+        "enum('a', 'b')", "'b'", "b"};
+    design_live(s, other, live, sv(database));
+    s.close();
+    other.close();
+}
+
 int main() {
     // A connection that falls back to the client's default socket must never reach a developer's own server.
     setenv("MYSQL_UNIX_PORT", "/nonexistent/rova-core-tests.sock", 1);
@@ -3495,6 +4029,12 @@ int main() {
     test_edit_sqlite();
     test_edit_pg();
     test_edit_mysql();
+    test_table_design();
+    test_ddl();
+    test_schema_change_batch();
+    test_design_sqlite();
+    test_design_pg();
+    test_design_mysql();
     std::printf("core_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

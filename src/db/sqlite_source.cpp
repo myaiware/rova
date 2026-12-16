@@ -624,7 +624,7 @@ void SqliteSession::run_apply() {
     RunSummary summary;
     char err[512];
     if (!open_db(err, sizeof err)) {
-        edit_note_error(&edit_result_, nullptr, -1, err);
+        edit_note_error(&edit_result_, batch_, -1, err);
     } else {
         SqliteEdit engine = {db_, &cancel_};
         run_edit_batch(*batch_, engine, &edit_result_);
