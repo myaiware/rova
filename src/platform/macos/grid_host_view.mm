@@ -134,6 +134,14 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     // One filter field for every table tab, like the editor; _filterTab is the tab whose filter it shows.
     NSTextField* _filterField;
     uint32_t _filterTab;
+    // The table name field and the statement preview of the active designer tab, keyed by its query number.
+    NSTextField* _nameField;
+    uint32_t _nameNumber;
+    NSScrollView* _previewScroll;
+    NSTextView* _previewText;
+    uint32_t _previewNumber;
+    uint64_t _previewRevision;
+    bool _designShown;
     // The field over the cell being edited; the tab is identified by its query number, which outlives a slot.
     NSTextField* _cellField;
     uint32_t _cellTab;
@@ -210,6 +218,45 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         _filterField.delegate = self;
         _filterField.hidden = YES;
         [self addSubview:_filterField];
+    }
+    if (!_nameField) {
+        _nameField = [NSTextField textFieldWithString:@""];
+        _nameField.identifier = @"design.name";
+        _nameField.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+        _nameField.placeholderString = @"Table name";
+        _nameField.bezelStyle = NSTextFieldRoundedBezel;
+        _nameField.usesSingleLineMode = YES;
+        _nameField.cell.scrollable = YES;
+        _nameField.cell.wraps = NO;
+        _nameField.delegate = self;
+        _nameField.hidden = YES;
+        [self addSubview:_nameField];
+    }
+    if (!_previewScroll) {
+        NSColor* background = [NSColor colorWithSRGBRed:0x1E / 255.0 green:0x1F / 255.0 blue:0x23 / 255.0 alpha:1];
+        _previewScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
+        _previewScroll.hasVerticalScroller = YES;
+        _previewScroll.autohidesScrollers = YES;
+        _previewScroll.borderType = NSNoBorder;
+        _previewScroll.drawsBackground = YES;
+        _previewScroll.backgroundColor = background;
+        _previewText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 400, 200)];
+        _previewText.identifier = @"design.preview";
+        _previewText.editable = NO;
+        _previewText.selectable = YES;
+        _previewText.richText = NO;
+        _previewText.drawsBackground = YES;
+        _previewText.backgroundColor = background;
+        _previewText.textContainerInset = NSMakeSize(6, 6);
+        _previewText.minSize = NSMakeSize(0, 0);
+        _previewText.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+        _previewText.verticallyResizable = YES;
+        _previewText.horizontallyResizable = NO;
+        _previewText.autoresizingMask = NSViewWidthSizable;
+        _previewText.textContainer.widthTracksTextView = YES;
+        _previewScroll.documentView = _previewText;
+        _previewScroll.hidden = YES;
+        [self addSubview:_previewScroll];
     }
     [self reloadGeometry];
 
@@ -351,6 +398,42 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
             [self.window makeFirstResponder:self];
         }
     }
+    const bool designer = session.is_designer_tab(active);
+    if (designer) {
+        if (active != _shownTab) {
+            [self.window makeFirstResponder:self];
+        }
+        _nameField.frame = NSMakeRect(layout.results.x + 6, layout.results.y + 4, layout.results.w - 12,
+                                      kTableBarHeightPt - 8);
+        const uint32_t number = session.query_number(active);
+        if (_nameNumber != number || _nameField.hidden) {
+            const StrView name = session.design_name(active);
+            _nameField.stringValue = name.len ? [[NSString alloc] initWithBytes:name.ptr
+                                                                          length:name.len
+                                                                        encoding:NSUTF8StringEncoding] ?: @""
+                                              : @"";
+            _nameNumber = number;
+        }
+        _nameField.hidden = NO;
+        const NSRect preview = NSMakeRect(layout.editor.x, layout.editor.y, layout.editor.w, layout.editor.h);
+        if (!NSEqualRects(_previewScroll.frame, preview)) {
+            _previewScroll.frame = preview;
+        }
+        _previewScroll.hidden = NO;
+        [self syncDesignPreview];
+    } else if (_designShown) {
+        NSResponder* focus = self.window.firstResponder;
+        const bool editing = _nameField.currentEditor != nil ||
+                             ([focus isKindOfClass:[NSView class]] && [(NSView*)focus isDescendantOf:_previewScroll]);
+        _nameField.hidden = YES;
+        _nameNumber = 0;
+        _previewScroll.hidden = YES;
+        _previewNumber = 0;
+        if (editing) {
+            [self.window makeFirstResponder:self];
+        }
+    }
+    _designShown = designer;
     if ([self editingCell]) {
         if (active != _cellTab || session.query_number(active) != _cellNumber) {
             [self endCellEdit:YES];
@@ -370,6 +453,9 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (session.is_diagram_tab(active)) {
         session.reload_diagram(active);
         [self wake];
+        return;
+    }
+    if (session.is_designer_tab(active)) {
         return;
     }
     if (session.is_table_tab(active)) {
@@ -416,7 +502,8 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 - (void)requestCloseQueryAtIndex:(uint32_t)index {
     Session& session = app().session;
     if (session.applying_edits(index)) {
-        session.set_query_note(index, "The changes are being applied, \u2318. stops them");
+        session.set_query_note(index, session.is_designer_tab(index) ? "The table is being created, \u2318. stops it"
+                                                                     : "The changes are being applied, \u2318. stops them");
         [self wake];
         return;
     }
@@ -481,7 +568,8 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         return;
     }
     if (session.applying_edits(index)) {
-        session.set_query_note(index, "The changes are being applied, \u2318. stops them");
+        session.set_query_note(index, session.is_designer_tab(index) ? "The table is being created, \u2318. stops it"
+                                                                     : "The changes are being applied, \u2318. stops them");
         [self wake];
         return;
     }
@@ -489,14 +577,25 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         return;
     }
     const uint32_t number = session.query_number(index);
-    StrView schema{};
-    StrView object{};
-    session.table_of(index, &schema, &object);
-    NSString* name = [[NSString alloc] initWithBytes:object.ptr length:object.len encoding:NSUTF8StringEncoding];
     NSAlert* alert = [[NSAlert alloc] init];
-    alert.messageText = [NSString stringWithFormat:@"Discard %u %@ to %@?", pending,
-                                                   pending == 1 ? @"change" : @"changes", name ?: @"the table"];
-    alert.informativeText = @"They have not been applied. Apply Changes (\u2318S) writes them to the database.";
+    if (session.is_designer_tab(index)) {
+        const StrView design = session.design_name(index);
+        NSString* name = design.len ? [[NSString alloc] initWithBytes:design.ptr
+                                                               length:design.len
+                                                             encoding:NSUTF8StringEncoding]
+                                    : nil;
+        alert.messageText = name ? [NSString stringWithFormat:@"Discard the design of %@?", name]
+                                 : @"Discard the new table design?";
+        alert.informativeText = @"The table has not been created. Apply Changes (\u2318S) creates it.";
+    } else {
+        StrView schema{};
+        StrView object{};
+        session.table_of(index, &schema, &object);
+        NSString* name = [[NSString alloc] initWithBytes:object.ptr length:object.len encoding:NSUTF8StringEncoding];
+        alert.messageText = [NSString stringWithFormat:@"Discard %u %@ to %@?", pending,
+                                                       pending == 1 ? @"change" : @"changes", name ?: @"the table"];
+        alert.informativeText = @"They have not been applied. Apply Changes (\u2318S) writes them to the database.";
+    }
     [alert addButtonWithTitle:[NSString stringWithFormat:@"Discard and %@", verb]].identifier = @"edits.discard";
     [alert addButtonWithTitle:@"Cancel"].identifier = @"edits.cancel";
     alert.window.identifier = @"edits.alert";
@@ -516,6 +615,145 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
                   }];
 }
 
+#pragma mark Table designer
+
+// One string per change of the design, never per frame.
+- (void)syncDesignPreview {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    if (!session.is_designer_tab(active)) {
+        return;
+    }
+    uint64_t revision = 0;
+    const StrView text = session.design_preview(active, &revision);
+    const uint32_t number = session.query_number(active);
+    if (number == _previewNumber && revision == _previewRevision) {
+        return;
+    }
+    _previewNumber = number;
+    _previewRevision = revision;
+    NSString* string = text.len ? [[NSString alloc] initWithBytes:text.ptr length:text.len encoding:NSUTF8StringEncoding]
+                                : nil;
+    _previewText.string = string ?: @"";
+    _previewText.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    _previewText.textColor = [NSColor colorWithSRGBRed:0xD7 / 255.0 green:0xDA / 255.0 blue:0xE0 / 255.0 alpha:1];
+}
+
+- (void)focusDesignName {
+    if (app().session.is_designer_tab(app().session.active()) && !_nameField.hidden) {
+        [self.window makeFirstResponder:_nameField];
+    }
+}
+
+- (void)controlTextDidChange:(NSNotification*)note {
+    if (note.object != _nameField) {
+        return;
+    }
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    if (!session.is_designer_tab(active) || session.query_number(active) != _nameNumber) {
+        return;
+    }
+    NSString* value = _nameField.stringValue ?: @"";
+    const char* utf8 = value.UTF8String ?: "";
+    const NSUInteger len = [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (!session.set_design_name(active, StrView{utf8, static_cast<uint32_t>(len)})) {
+        const StrView name = session.design_name(active);
+        _nameField.stringValue = name.len ? [[NSString alloc] initWithBytes:name.ptr
+                                                                      length:name.len
+                                                                    encoding:NSUTF8StringEncoding] ?: @""
+                                          : @"";
+    }
+    [self syncDesignPreview];
+    [self wake];
+}
+
+- (void)afterDesignChange {
+    [self syncDesignPreview];
+    app().session.active_grid().mark_dirty();
+    [self wake];
+}
+
+- (void)insertDesignColumnAt:(uint64_t)at {
+    [self endCellEdit:YES];
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    const int64_t row = session.insert_design_column(active, at);
+    if (row >= 0) {
+        session.active_grid().set_cursor(static_cast<uint64_t>(row), kDesignName);
+        [self.window makeFirstResponder:self];
+        [self beginCellEdit];
+    }
+    [self afterDesignChange];
+}
+
+- (void)addDesignColumn:(id)sender {
+    [self insertDesignColumnAt:app().session.active_tab().store.row_count()];
+}
+
+- (void)insertDesignColumn:(id)sender {
+    [self insertDesignColumnAt:app().session.active_grid().cursor_row()];
+}
+
+- (void)deleteDesignColumn:(id)sender {
+    [self endCellEdit:NO];
+    Session& session = app().session;
+    session.remove_design_column(session.active(), session.active_grid().cursor_row());
+    [self afterDesignChange];
+}
+
+- (void)moveDesignColumn:(int)direction {
+    [self endCellEdit:YES];
+    Session& session = app().session;
+    session.move_design_column(session.active(), session.active_grid().cursor_row(), direction);
+    [self afterDesignChange];
+}
+
+- (void)moveDesignColumnUp:(id)sender {
+    [self moveDesignColumn:-1];
+}
+
+- (void)moveDesignColumnDown:(id)sender {
+    [self moveDesignColumn:1];
+}
+
+- (void)toggleDesignColumn:(NSMenuItem*)sender {
+    [self endCellEdit:YES];
+    Session& session = app().session;
+    session.toggle_design_cell(session.active(), session.active_grid().cursor_row(), static_cast<uint32_t>(sender.tag));
+    [self afterDesignChange];
+}
+
+- (NSMenu*)designMenuAt:(uint64_t)row col:(uint32_t)col {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    if (session.can_edit_cell(active, row, col)) {
+        [menu addItemWithTitle:@"Edit Cell" action:@selector(editCell:) keyEquivalent:@""].target = self;
+    }
+    struct Switch {
+        NSString* title;
+        uint32_t col;
+    };
+    const Switch switches[] = {{@"Not Null", kDesignNotNull}, {@"Key", kDesignKey}, {@"Auto Increment", kDesignAutoIncrement}};
+    for (const Switch& sw : switches) {
+        NSMenuItem* item = [menu addItemWithTitle:sw.title action:@selector(toggleDesignColumn:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = sw.col;
+        const Cell cell = session.tab(active).store.cell(row, sw.col);
+        item.state = cell.text.len > 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Add Column" action:@selector(addDesignColumn:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Insert Column" action:@selector(insertDesignColumn:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Delete Column" action:@selector(deleteDesignColumn:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Move Column Up" action:@selector(moveDesignColumnUp:) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Move Column Down" action:@selector(moveDesignColumnDown:) keyEquivalent:@""].target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""].target = self;
+    return menu;
+}
+
 #pragma mark Cell editing
 
 - (BOOL)beginCellEdit {
@@ -531,6 +769,12 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     const uint32_t col = grid.cursor_col();
     StrView text{};
     bool null = false;
+    if (!key && session.design_toggles(active, col)) {
+        session.toggle_design_cell(active, row, col);
+        [self syncDesignPreview];
+        [self wake];
+        return YES;
+    }
     if (const char* why = session.edit_refusal(active, row, col)) {
         session.set_query_note(active, why);
         [self wake];
@@ -580,11 +824,16 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
 // A key that types text on a cell of a table tab starts an edit with it, as in a spreadsheet.
 - (BOOL)typeStartsCellEdit:(NSEvent*)event {
     Session& session = app().session;
-    if (session.prompt_active() || session.sidebar_focused() || !session.is_table_tab(session.active()) ||
+    const uint32_t active = session.active();
+    if (session.prompt_active() || session.sidebar_focused() ||
+        !(session.is_table_tab(active) || session.is_designer_tab(active)) ||
         (event.modifierFlags & NSEventModifierFlagControl) || event.characters.length == 0) {
         return NO;
     }
     const unichar first = [event.characters characterAtIndex:0];
+    if (session.design_toggles(active, session.active_grid().cursor_col())) {
+        return first == ' ' && [self beginCellEdit];
+    }
     // Control characters (Return, Tab, Esc, Backspace) and the function key range (arrows, Home, F1) navigate.
     if (first < 0x20 || first == 0x7F || (first >= 0xF700 && first <= 0xF8FF)) {
         return NO;
@@ -687,6 +936,10 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
             [self syncWorkspace];
         }
         bool changed = session.refresh();
+        // A created table turns its designer tab into a table tab.
+        if (session.is_designer_tab(session.active()) != _designShown) {
+            [self syncWorkspace];
+        }
         uint32_t closed = 0;
         bool any_closed = false;
         while (session.take_closed_query(&closed)) {
@@ -1110,7 +1363,7 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     }
     if (session.shows_grid() && grid.hit_test_cell(gx, gy, &row, &col)) {
         grid.set_cursor(row, col);
-        if (event.clickCount == 2 && session.is_table_tab(session.active())) {
+        if (event.clickCount == 2 && (session.is_table_tab(session.active()) || session.is_designer_tab(session.active()))) {
             [self beginCellEdit];
             return;
         }
@@ -1190,6 +1443,9 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     session.set_sidebar_focused(false);
     grid.set_cursor(row, col);
     [self wake];
+    if (session.is_designer_tab(session.active())) {
+        return [self designMenuAt:row col:col];
+    }
     NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
     [menu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Copy Row" action:@selector(copyRow:) keyEquivalent:@""].target = self;
@@ -1233,6 +1489,7 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     if (node != kNoNode) {
         [menu addItemWithTitle:@"Copy Name" action:@selector(copy:) keyEquivalent:@""].target = self;
     }
+    [menu addItemWithTitle:@"New Table\u2026" action:@selector(newTable:) keyEquivalent:@""];
     [menu addItemWithTitle:@"Show ER Diagram" action:@selector(showDiagram:) keyEquivalent:@""];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Refresh Objects" action:@selector(refreshObjects:) keyEquivalent:@""];
@@ -1344,13 +1601,34 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
                                    session.active_grid().cursor_col());
     }
     if (item.action == @selector(performTextFinderAction:)) {
-        return session.is_table_tab(session.active()) && item.tag == NSTextFinderActionShowFindInterface;
+        return (session.is_table_tab(session.active()) || session.is_designer_tab(session.active())) &&
+               item.tag == NSTextFinderActionShowFindInterface;
+    }
+    const uint32_t active = session.active();
+    const bool designing = session.is_designer_tab(active) && !session.applying_edits(active);
+    const uint64_t rows = session.active_tab().store.row_count();
+    const uint64_t row = session.active_grid().cursor_row();
+    if (item.action == @selector(addDesignColumn:) || item.action == @selector(insertDesignColumn:)) {
+        return designing;
+    }
+    if (item.action == @selector(deleteDesignColumn:) || item.action == @selector(toggleDesignColumn:)) {
+        return designing && row < rows;
+    }
+    if (item.action == @selector(moveDesignColumnUp:)) {
+        return designing && row > 0 && row < rows;
+    }
+    if (item.action == @selector(moveDesignColumnDown:)) {
+        return designing && row + 1 < rows;
     }
     return YES;
 }
 
 // Edit > Find gives the filter field of a table tab the keyboard; the editor handles it in a query tab.
 - (void)performTextFinderAction:(id)sender {
+    if (app().session.is_designer_tab(app().session.active()) && !_nameField.hidden) {
+        [self.window makeFirstResponder:_nameField];
+        return;
+    }
     if (!app().session.is_table_tab(app().session.active()) || _filterField.hidden) {
         NSBeep();
         return;
@@ -1384,8 +1662,31 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         }
         if (selector == @selector(insertTab:) || selector == @selector(insertBacktab:)) {
             [self endCellEdit:YES];
-            app().session.active_grid().move_cursor(0, selector == @selector(insertTab:) ? 1 : -1);
-            [self beginCellEdit];
+            Session& session = app().session;
+            GridView& grid = session.active_grid();
+            const int direction = selector == @selector(insertTab:) ? 1 : -1;
+            grid.move_cursor(0, direction);
+            // The switches of a designer take no text, so Tab passes over them.
+            while (session.design_toggles(session.active(), grid.cursor_col())) {
+                const uint32_t before = grid.cursor_col();
+                grid.move_cursor(0, direction);
+                if (grid.cursor_col() == before) {
+                    break;
+                }
+            }
+            if (!session.design_toggles(session.active(), grid.cursor_col())) {
+                [self beginCellEdit];
+            }
+            [self wake];
+            return YES;
+        }
+        return NO;
+    }
+    if (control == _nameField) {
+        if (selector == @selector(insertNewline:) || selector == @selector(cancelOperation:) ||
+            selector == @selector(insertTab:) || selector == @selector(insertBacktab:)) {
+            [self.window makeFirstResponder:self];
+            [self wake];
             return YES;
         }
         return NO;
@@ -1615,7 +1916,7 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
     } else if (selector == @selector(insertBacktab:)) {
         grid.move_cursor(0, -1);
     } else if (selector == @selector(insertNewline:)) {
-        if (!session.prompt_active() && session.is_table_tab(session.active())) {
+        if (!session.prompt_active() && (session.is_table_tab(session.active()) || session.is_designer_tab(session.active()))) {
             [self beginCellEdit];
             return;
         }

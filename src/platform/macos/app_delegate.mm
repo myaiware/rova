@@ -43,6 +43,7 @@ constexpr NSInteger kTagApplyChanges = 25;
 constexpr NSInteger kTagDiscardChanges = 26;
 constexpr NSInteger kTagShowDiagram = 27;
 constexpr NSInteger kTagExportDiagram = 28;
+constexpr NSInteger kTagNewTable = 29;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -187,6 +188,8 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [file addItem:[NSMenuItem separatorItem]];
     add_item(file, @"Open SQLite DB…", @selector(openDocument:), @"o", NSEventModifierFlagCommand, self, kTagOpenSqlite);
     [file addItem:[NSMenuItem separatorItem]];
+    add_item(file, @"New Table…", @selector(newTable:), @"", 0, self, kTagNewTable);
+    [file addItem:[NSMenuItem separatorItem]];
     add_item(file, @"Export Diagram…", @selector(exportDiagram:), @"e", NSEventModifierFlagCommand | NSEventModifierFlagShift,
              self, kTagExportDiagram);
     [file addItem:[NSMenuItem separatorItem]];
@@ -215,6 +218,12 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Apply Changes", @selector(applyChanges:), @"s", NSEventModifierFlagCommand, self, kTagApplyChanges);
     add_item(query, @"Discard Changes", @selector(discardChanges:), @"", 0, self, kTagDiscardChanges);
+    [query addItem:[NSMenuItem separatorItem]];
+    add_item(query, @"Add Column", @selector(addDesignColumn:), @"", 0);
+    add_item(query, @"Insert Column", @selector(insertDesignColumn:), @"", 0);
+    add_item(query, @"Delete Column", @selector(deleteDesignColumn:), @"", 0);
+    add_item(query, @"Move Column Up", @selector(moveDesignColumnUp:), @"", 0);
+    add_item(query, @"Move Column Down", @selector(moveDesignColumnDown:), @"", 0);
     [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Begin Transaction", @selector(beginTransaction:), @"", 0, self, kTagBegin);
     add_item(query, @"Commit", @selector(commitTransaction:), @"", 0, self, kTagCommit);
@@ -305,6 +314,11 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
         case kTagApplyChanges:
         case kTagDiscardChanges:
             // An open cell field counts, so ⌘S while typing keeps the text and applies it.
+            if (session.is_designer_tab(session.active())) {
+                const bool ready = item.tag == kTagApplyChanges ? session.can_apply(session.active())
+                                                                : session.can_discard(session.active());
+                return (ready || [_view editingCell]) && !session.applying_edits(session.active());
+            }
             return (session.pending_edits(session.active()) > 0 || [_view editingCell]) &&
                    !session.query_running(session.active());
         case kTagBegin:
@@ -326,6 +340,8 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return has_db && !session.schema_loading();
         case kTagShowDiagram:
             return has_db;
+        case kTagNewTable:
+            return has_db && session.can_open_query_tab();
         case kTagExportDiagram: {
             uint64_t generation = 0;
             return session.drawn_diagram(session.active(), &generation) != nullptr;
@@ -564,8 +580,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     const uint32_t applying = session.tabs_applying_edits();
     if (applying > 0) {
         NSAlert* alert = [[NSAlert alloc] init];
-        alert.messageText = applying == 1 ? @"A table tab is still applying its changes"
-                                          : [NSString stringWithFormat:@"%u table tabs are still applying their changes", applying];
+        NSString* kind = session.tabs_applying_designs() > 0 ? @"" : @"table ";
+        alert.messageText = applying == 1 ? [NSString stringWithFormat:@"A %@tab is still applying its changes", kind]
+                                          : [NSString stringWithFormat:@"%u %@tabs are still applying their changes", applying, kind];
         alert.informativeText = @"Quit once they are written, or stop them with Stop Query (⌘.) in their tab.";
         [alert addButtonWithTitle:@"OK"];
         alert.window.identifier = @"edits.applying.alert";
@@ -575,8 +592,9 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     const uint32_t edited = session.tabs_with_pending_edits();
     if (edited > 0) {
         NSAlert* alert = [[NSAlert alloc] init];
-        alert.messageText = edited == 1 ? @"A table tab has changes that were not applied"
-                                        : [NSString stringWithFormat:@"%u table tabs have changes that were not applied", edited];
+        NSString* kind = session.tabs_with_pending_designs() > 0 ? @"" : @"table ";
+        alert.messageText = edited == 1 ? [NSString stringWithFormat:@"A %@tab has changes that were not applied", kind]
+                                        : [NSString stringWithFormat:@"%u %@tabs have changes that were not applied", edited, kind];
         alert.informativeText = @"Quitting discards them. Apply Changes (\u2318S) writes them to the database.";
         [alert addButtonWithTitle:@"Discard and Quit"];
         [alert addButtonWithTitle:@"Cancel"];
@@ -691,6 +709,17 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
 - (void)refreshObjects:(id)sender {
     app().session.reload_schema();
     [_view syncWorkspace];
+}
+
+// In the schema of the sidebar selection, else the home schema.
+- (void)newTable:(id)sender {
+    Session& session = app().session;
+    if (session.open_designer_tab(session.sidebar_selection()) < 0) {
+        [self reportError:session.error() title:@"Could not open a new table"];
+        return;
+    }
+    [_view syncWorkspace];
+    [_view focusDesignName];
 }
 
 // The schema of the sidebar selection, else the home schema; SQLite draws the whole file.

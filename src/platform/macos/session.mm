@@ -136,8 +136,13 @@ void Session::apply_viewports() {
     GridViewport split = chrome_view_.results_viewport(chrome_view_.layout(true, editor_height_pt_, sidebar));
     GridViewport table = plain;
     table.top_inset_pt = kTableBarHeightPt;
+    GridViewport design = split;
+    design.top_inset_pt = kTableBarHeightPt;
     for (uint32_t i = 0; i < kTabCount; i++) {
-        tabs_[i].grid.set_viewport(i < kFirstQueryTab ? plain : is_table_tab(i) ? table : split);
+        tabs_[i].grid.set_viewport(i < kFirstQueryTab ? plain
+                                   : is_table_tab(i)  ? table
+                                   : is_designer_tab(i) ? design
+                                                        : split);
         if (is_diagram_tab(i)) {
             query(i).er_view.set_viewport(plain);
         }
@@ -148,7 +153,7 @@ void Session::apply_viewports() {
 }
 
 WorkspaceLayout Session::layout() const {
-    return chrome_view_.layout(has_editor(active_), editor_height_pt_, sidebar_shown() ? sidebar_width_pt_ : 0);
+    return chrome_view_.layout(has_editor_area(active_), editor_height_pt_, sidebar_shown() ? sidebar_width_pt_ : 0);
 }
 
 uint32_t Session::visible_tabs(uint32_t* out) const {
@@ -420,6 +425,11 @@ int32_t Session::open_query_tab() {
     q.diagram = false;
     q.stage = DiagramStage::None;
     q.er_selected = kNoBox;
+    q.designer = false;
+    q.design_changed = false;
+    q.created = false;
+    q.preview_text = StrView{"", 0};
+    q.design_problem[0] = 0;
     Tab& t = tabs_[index];
     t.grid.attach(nullptr);
     t.present = true;
@@ -518,6 +528,13 @@ bool Session::close_tab(uint32_t index) {
     q.stage = DiagramStage::None;
     q.er_kept_schema[0] = 0;
     q.er_kept_object[0] = 0;
+    q.designer = false;
+    q.design_changed = false;
+    q.created = false;
+    q.design.release();
+    q.preview_text = StrView{"", 0};
+    q.preview.release();
+    q.design_problem[0] = 0;
     Tab& t = tabs_[index];
     t.grid.set_edits(nullptr);
     t.grid.attach(nullptr);
@@ -796,6 +813,10 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
         } else if (i >= kFirstQueryTab) {
             if (tabs_[i].present && query(i).table) {
                 b.str(query(i).object);
+            } else if (tabs_[i].present && query(i).designer) {
+                const StrView name = query(i).design.name();
+                b.view(name.len > 0 ? name : StrView{"new table", 9});
+                b.str(" design");
             } else if (tabs_[i].present && query(i).diagram) {
                 b.str(query(i).schema[0] ? query(i).schema : query(i).label);
                 b.str(" diagram");
@@ -882,6 +903,27 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
             }
         }
         out->placeholder_len = p.len;
+    } else if (is_designer_tab(active_)) {
+        const QueryTab& q = query(active_);
+        s.str(q.label);
+        if (q.schema[0]) {
+            s.str(" \xE2\x80\xBA ");
+            s.str(q.schema);
+        }
+        s.str(kSep);
+        if (q.applying) {
+            s.str("creating the table\xE2\x80\xA6");
+        } else if (q.note[0]) {
+            s.str(q.note);
+        } else if (q.design_problem[0]) {
+            s.str(q.design_problem);
+        } else {
+            const uint32_t columns = q.design.column_count();
+            s.u64(columns);
+            s.str(columns == 1 ? " column" : " columns");
+            s.str(kSep);
+            s.str("\xE2\x8C\x98S creates the table");
+        }
     } else if (is_query_tab(active_)) {
         const QueryTab& q = query(active_);
         const TableStore& store = tabs_[active_].store;
@@ -958,6 +1000,10 @@ void Session::build_text(Text* out, uint64_t now_ns) const {
             s.str(kSep);
             s.u64(q.updated);
             s.str(q.updated == 1 ? " row updated" : " rows updated");
+        }
+        if (q.table && q.created) {
+            s.str(kSep);
+            s.str("table created");
         }
         if (q.table && q.edits.count() > 0) {
             s.str(kSep);
@@ -1501,6 +1547,7 @@ int32_t Session::open_table_tab(uint32_t node) {
 bool Session::run_table(uint32_t index) {
     QueryTab& q = query(index);
     q.updated = 0;
+    q.created = false;
     const SqlDialect dialect = query_dialect(index);
     StrView condition{q.filter, static_cast<uint32_t>(strlen(q.filter))};
     const TableCondition check = check_table_condition(dialect, condition);
@@ -1583,6 +1630,15 @@ bool Session::edits_pending(uint32_t index) {
 }
 
 const char* Session::edit_refusal(uint32_t index, uint64_t row, uint32_t col) {
+    if (is_designer_tab(index)) {
+        if (query(index).applying) {
+            return "The table is being created, \xE2\x8C\x98. stops it";
+        }
+        if (row >= query(index).design.column_count() || col >= tabs_[index].store.column_count()) {
+            return "There is no cell there";
+        }
+        return design_toggles(index, col) ? "Space, Return or a double click switches it" : nullptr;
+    }
     if (!is_table_tab(index)) {
         return "Only a table tab edits its rows";
     }
@@ -1615,6 +1671,30 @@ const char* Session::edit_refusal(uint32_t index, uint64_t row, uint32_t col) {
 }
 
 bool Session::cell_text(uint32_t index, uint64_t row, uint32_t col, StrView* text, bool* null) {
+    if (is_designer_tab(index)) {
+        const TableDesign& design = query(index).design;
+        if (row >= design.column_count()) {
+            return false;
+        }
+        const DesignColumn& c = design.column(static_cast<uint32_t>(row));
+        *null = false;
+        switch (col) {
+            case kDesignName:
+                *text = c.name;
+                return true;
+            case kDesignType:
+                *text = c.type;
+                return true;
+            case kDesignDefault:
+                *text = c.default_sql;
+                return true;
+            case kDesignComment:
+                *text = c.comment;
+                return design_has_comments(query_dialect(index));
+            default:
+                return false;
+        }
+    }
     if (!is_table_tab(index)) {
         return false;
     }
@@ -1637,6 +1717,30 @@ bool Session::edit_cell(uint32_t index, uint64_t row, uint32_t col, StrView text
     if (const char* why = edit_refusal(index, row, col)) {
         set_query_note(index, why);
         return false;
+    }
+    if (is_designer_tab(index)) {
+        StrView shown{};
+        bool shown_null = false;
+        if (!cell_text(index, row, col, &shown, &shown_null)) {
+            return false;
+        }
+        const StrView value = null ? StrView{"", 0} : text;
+        if (same_text(shown, value)) {
+            return true;
+        }
+        QueryTab& q = query(index);
+        const DesignText field = col == kDesignName      ? DesignText::Name
+                                 : col == kDesignType    ? DesignText::Type
+                                 : col == kDesignDefault ? DesignText::Default
+                                                         : DesignText::Comment;
+        if (!q.design.set_text(static_cast<uint32_t>(row), field, value)) {
+            set_query_note(index, q.design.refusal() == DesignRefusal::NulByte
+                                      ? "A value cannot hold a NUL character"
+                                      : "The design is too large, apply or discard it");
+            return false;
+        }
+        design_edited(index, true, row);
+        return true;
     }
     QueryTab& q = query(index);
     q.updated = 0;
@@ -1669,7 +1773,41 @@ bool Session::cell_edited(uint32_t index, uint64_t row, uint32_t col) const {
 }
 
 uint32_t Session::pending_edits(uint32_t index) const {
+    if (is_designer_tab(index)) {
+        return query(index).design_changed ? 1 : 0;
+    }
     return is_table_tab(index) ? query(index).edits.count() : 0;
+}
+
+uint32_t Session::tabs_with_pending_designs() const {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        n += is_designer_tab(query_order_[i]) && query(query_order_[i]).design_changed ? 1 : 0;
+    }
+    return n;
+}
+
+uint32_t Session::tabs_applying_designs() const {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < query_count_; i++) {
+        n += is_designer_tab(query_order_[i]) && query(query_order_[i]).applying ? 1 : 0;
+    }
+    return n;
+}
+
+bool Session::can_apply(uint32_t index) const {
+    if (is_designer_tab(index)) {
+        const QueryTab& q = query(index);
+        return !q.applying && q.design_problem[0] == 0;
+    }
+    return is_table_tab(index) && query(index).edits.count() > 0 && !query(index).applying;
+}
+
+bool Session::can_discard(uint32_t index) const {
+    if (is_designer_tab(index)) {
+        return query(index).design_changed && !query(index).applying;
+    }
+    return is_table_tab(index) && query(index).edits.count() > 0 && !query(index).applying;
 }
 
 uint32_t Session::tabs_with_pending_edits() const {
@@ -1689,6 +1827,19 @@ uint32_t Session::tabs_applying_edits() const {
 }
 
 bool Session::discard_edits(uint32_t index) {
+    if (is_designer_tab(index) && !query(index).applying) {
+        QueryTab& q = query(index);
+        const SqlDialect dialect = query_dialect(index);
+        if (!q.design.reset(design_id_type(dialect), design_id_auto_increment(dialect))) {
+            set_query_note(index, "Cannot reserve memory");
+            return false;
+        }
+        q.design_changed = false;
+        q.note[0] = 0;
+        rebuild_design_rows(index, 0);
+        rebuild_design_preview(index);
+        return true;
+    }
     if (!is_table_tab(index) || query(index).applying) {
         return false;
     }
@@ -1699,6 +1850,9 @@ bool Session::discard_edits(uint32_t index) {
 }
 
 bool Session::apply_edits(uint32_t index) {
+    if (is_designer_tab(index)) {
+        return apply_design(index);
+    }
     if (!is_table_tab(index)) {
         return false;
     }
@@ -1750,6 +1904,10 @@ bool Session::apply_edits(uint32_t index) {
 }
 
 void Session::finish_apply(uint32_t index) {
+    if (is_designer_tab(index)) {
+        finish_design(index);
+        return;
+    }
     QueryTab& q = query(index);
     q.applying = false;
     const EditResult& r = edit_result_of(q);
@@ -2199,6 +2357,375 @@ uint32_t Session::diagram_title(uint32_t index, char* out, uint32_t cap) const {
         b.str(" diagram");
     }
     return b.len;
+}
+
+int32_t Session::open_designer_tab(uint32_t node) {
+    if (kind_ == DbKind::None) {
+        snprintf(error_, sizeof(error_), "Open a connection first");
+        return -1;
+    }
+    char decoded[kServerUrlCap];
+    StrView schema = {"", 0};
+    if (kind_ != DbKind::Sqlite) {
+        uint32_t at = node < schema_.node_count() ? node : home_schema_node();
+        while (at != kNoNode && schema_.node(at).kind != SchemaNodeKind::Schema) {
+            at = schema_.node(at).parent;
+        }
+        schema = at != kNoNode ? schema_.node(at).label : home_schema(decoded, sizeof(decoded));
+    }
+    const bool fits = schema.len < sizeof(QueryTab::schema);
+    if (kind_ != DbKind::Sqlite && (schema.len == 0 || !fits)) {
+        snprintf(error_, sizeof(error_), schema.len == 0 ? "Select a schema in the sidebar first" : "The schema name is too long");
+        memset_s(decoded, sizeof(decoded), 0, sizeof(decoded));
+        return -1;
+    }
+    const int32_t opened = open_query_tab();
+    if (opened < 0) {
+        memset_s(decoded, sizeof(decoded), 0, sizeof(decoded));
+        return -1;
+    }
+    const uint32_t index = static_cast<uint32_t>(opened);
+    QueryTab& q = query(index);
+    copy_utf8(q.schema, sizeof(q.schema), schema.ptr, schema.len);
+    memset_s(decoded, sizeof(decoded), 0, sizeof(decoded));
+    const SqlDialect dialect = query_dialect(index);
+    if (!q.design.reset(design_id_type(dialect), design_id_auto_increment(dialect))) {
+        close_tab(index);
+        snprintf(error_, sizeof(error_), "Cannot reserve memory");
+        return -1;
+    }
+    q.designer = true;
+    q.design_changed = false;
+    Tab& t = tabs_[index];
+    t.grid.attach(&t.store);
+    apply_viewports();
+    rebuild_design_rows(index, 0);
+    rebuild_design_preview(index);
+    return opened;
+}
+
+bool Session::design_toggles(uint32_t index, uint32_t col) const {
+    return is_designer_tab(index) && (col == kDesignNotNull || col == kDesignKey || col == kDesignAutoIncrement);
+}
+
+// The worker reads only the batch, but a design changing under an apply would leave the tab showing another table.
+bool Session::design_frozen(uint32_t index) {
+    if (!query(index).applying) {
+        return false;
+    }
+    set_query_note(index, "The table is being created, \xE2\x8C\x98. stops it");
+    tabs_[index].grid.mark_dirty();
+    return true;
+}
+
+bool Session::toggle_design_cell(uint32_t index, uint64_t row, uint32_t col) {
+    if (!design_toggles(index, col) || design_frozen(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    if (row >= q.design.column_count()) {
+        return false;
+    }
+    const uint32_t r = static_cast<uint32_t>(row);
+    if (col == kDesignNotNull) {
+        q.design.toggle_not_null(r);
+    } else if (col == kDesignKey) {
+        q.design.toggle_key(r);
+    } else {
+        q.design.toggle_auto_increment(r);
+    }
+    design_edited(index, true, row);
+    return true;
+}
+
+bool Session::set_design_name(uint32_t index, StrView name) {
+    if (!is_designer_tab(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    if (same_text(q.design.name(), name)) {
+        return true;
+    }
+    if (design_frozen(index)) {
+        return false;
+    }
+    if (!q.design.set_name(name)) {
+        set_query_note(index, q.design.refusal() == DesignRefusal::NulByte ? "A name cannot hold a NUL character"
+                                                                           : "The design is too large, apply or discard it");
+        return false;
+    }
+    design_edited(index, false, UINT64_MAX);
+    return true;
+}
+
+StrView Session::design_name(uint32_t index) const {
+    return is_designer_tab(index) ? query(index).design.name() : StrView{"", 0};
+}
+
+int64_t Session::insert_design_column(uint32_t index, uint64_t at) {
+    if (!is_designer_tab(index) || design_frozen(index)) {
+        return -1;
+    }
+    QueryTab& q = query(index);
+    const uint32_t count = q.design.column_count();
+    const uint32_t row = at > count ? count : static_cast<uint32_t>(at);
+    if (!q.design.insert_column(row, design_column_type(query_dialect(index)))) {
+        set_query_note(index, count >= kMaxDesignColumns ? "A design holds at most 1000 columns"
+                                                         : "The design is too large, apply or discard it");
+        return -1;
+    }
+    design_edited(index, true, row);
+    return row;
+}
+
+bool Session::remove_design_column(uint32_t index, uint64_t row) {
+    if (!is_designer_tab(index) || design_frozen(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    if (row >= q.design.column_count() || !q.design.remove_column(static_cast<uint32_t>(row))) {
+        return false;
+    }
+    const uint32_t count = q.design.column_count();
+    design_edited(index, true, count == 0 ? 0 : std::min<uint64_t>(row, count - 1));
+    return true;
+}
+
+bool Session::move_design_column(uint32_t index, uint64_t row, int direction) {
+    if (!is_designer_tab(index) || design_frozen(index)) {
+        return false;
+    }
+    QueryTab& q = query(index);
+    const uint32_t count = q.design.column_count();
+    if (row >= count || (direction < 0 && row == 0) || (direction > 0 && row + 1 >= count)) {
+        return false;
+    }
+    const uint32_t to = static_cast<uint32_t>(direction < 0 ? row - 1 : row + 1);
+    q.design.move_column(static_cast<uint32_t>(row), to);
+    design_edited(index, true, to);
+    return true;
+}
+
+StrView Session::design_preview(uint32_t index, uint64_t* revision) const {
+    if (!is_designer_tab(index)) {
+        *revision = 0;
+        return StrView{"", 0};
+    }
+    *revision = query(index).preview_revision;
+    return query(index).preview_text;
+}
+
+void Session::design_edited(uint32_t index, bool rows_changed, uint64_t cursor_row) {
+    QueryTab& q = query(index);
+    q.design_changed = true;
+    q.note[0] = 0;
+    if (rows_changed) {
+        rebuild_design_rows(index, cursor_row);
+    }
+    rebuild_design_preview(index);
+    tabs_[index].grid.mark_dirty();
+}
+
+// Runs once per change on the main thread, the only thread that reads a designer's store; cursor_row UINT64_MAX keeps
+// the cursor where it is.
+void Session::rebuild_design_rows(uint32_t index, uint64_t cursor_row) {
+    struct Heading {
+        const char* name;
+        CellKind kind;
+        uint16_t width;
+    };
+    static constexpr Heading kHeadings[] = {
+        {"Name", CellKind::Text, 24},   {"Type", CellKind::Text, 20},           {"Not Null", CellKind::Text, 8},
+        {"Default", CellKind::Text, 20}, {"Key", CellKind::Integer, 4},         {"Auto Increment", CellKind::Text, 14},
+        {"Comment", CellKind::Text, 32},
+    };
+    static constexpr StrView kCheck = {"\xE2\x9C\x93", 3};
+    static constexpr StrView kBlank = {"", 0};
+    QueryTab& q = query(index);
+    Tab& t = tabs_[index];
+    GridView& grid = t.grid;
+    TableStore& store = t.store;
+    const uint64_t keep_row = cursor_row == UINT64_MAX ? grid.cursor_row() : cursor_row;
+    const uint32_t keep_col = grid.cursor_col();
+    const double scroll_x = grid.scroll_x();
+    const double scroll_y = grid.scroll_y();
+    const uint32_t columns = design_has_comments(query_dialect(index)) ? kDesignComment + 1 : kDesignComment;
+    auto put = [&store](CellSlice* cell, StrView text, CellKind kind) {
+        if (text.len == 0) {
+            *cell = make_cell(0, 0, CellKind::Text);
+            return true;
+        }
+        uint32_t offset = 0;
+        char* bytes = store.alloc_bytes(text.len, &offset);
+        if (bytes == nullptr) {
+            return false;
+        }
+        memcpy(bytes, text.ptr, text.len);
+        *cell = make_cell(offset, text.len, kind);
+        return true;
+    };
+    store.reset();
+    bool ok = store.begin_materialized(columns);
+    for (uint32_t c = 0; ok && c < columns; c++) {
+        ok = store.set_column(c, StrView{kHeadings[c].name, static_cast<uint32_t>(strlen(kHeadings[c].name))},
+                              kHeadings[c].kind, kHeadings[c].width);
+    }
+    store.publish_schema();
+    for (uint32_t r = 0; ok && r < q.design.column_count(); r++) {
+        const DesignColumn& d = q.design.column(r);
+        CellSlice* row = store.append_row();
+        if (row == nullptr) {
+            ok = false;
+            break;
+        }
+        char key[16];
+        const int key_len = d.key > 0 ? snprintf(key, sizeof(key), "%u", d.key) : 0;
+        const StrView cells[] = {d.name,
+                                 d.type,
+                                 d.not_null ? kCheck : kBlank,
+                                 d.default_sql,
+                                 StrView{key, static_cast<uint32_t>(key_len > 0 ? key_len : 0)},
+                                 d.auto_increment ? kCheck : kBlank,
+                                 d.comment};
+        for (uint32_t c = 0; ok && c < columns; c++) {
+            ok = put(&row[c], cells[c], kHeadings[c].kind);
+        }
+    }
+    store.publish_rows();
+    store.finish(ok ? LoadState::Done : LoadState::Failed,
+                 ok ? StrView{"", 0} : StrView{"The design is too large to show", 31});
+    grid.sync();
+    grid.scroll_by(scroll_x, scroll_y);
+    if (store.row_count() > 0) {
+        grid.set_cursor(std::min<uint64_t>(keep_row, store.row_count() - 1), std::min(keep_col, columns - 1));
+    }
+    grid.mark_dirty();
+}
+
+void Session::rebuild_design_preview(uint32_t index) {
+    QueryTab& q = query(index);
+    const StrView schema{q.schema, static_cast<uint32_t>(strlen(q.schema))};
+    EditBatch batch;
+    StrView text{"", 0};
+    if (build_create_table(query_dialect(index), schema, q.design, q.preview, &batch, q.design_problem,
+                           sizeof(q.design_problem)) &&
+        !format_batch_sql(batch, q.preview, &text)) {
+        copy_utf8(q.design_problem, sizeof(q.design_problem), "The design is too large", 23);
+    }
+    if (text.len == 0) {
+        q.preview.reset();
+        const uint32_t len = static_cast<uint32_t>(strlen(q.design_problem));
+        char* line = (q.preview.valid() || q.preview.reserve(kEditBatchReserve))
+                         ? static_cast<char*>(q.preview.alloc(len + 5, 1))
+                         : nullptr;
+        if (line != nullptr) {
+            memcpy(line, "-- ", 3);
+            memcpy(line + 3, q.design_problem, len);
+            line[len + 3] = '\n';
+            line[len + 4] = 0;
+            text = StrView{line, len + 4};
+        }
+    }
+    q.preview_text = text;
+    q.preview_revision++;
+}
+
+bool Session::apply_design(uint32_t index) {
+    QueryTab& q = query(index);
+    tabs_[index].grid.mark_dirty();
+    if (q.applying) {
+        return false;
+    }
+    if (running_of(q)) {
+        set_query_note(index, "A query is running, \xE2\x8C\x98. stops it");
+        return false;
+    }
+    const StrView schema{q.schema, static_cast<uint32_t>(strlen(q.schema))};
+    if (!build_create_table(query_dialect(index), schema, q.design, q.batch, &q.edit_batch, q.design_problem,
+                            sizeof(q.design_problem))) {
+        set_query_note(index, q.design_problem);
+        q.batch.release();
+        q.edit_batch = EditBatch{};
+        return false;
+    }
+    bool ok = false;
+    StrView why{nullptr, 0};
+    if (q.kind == DbKind::Sqlite) {
+        ok = q.sqlite.apply_async(&q.edit_batch);
+        why = q.sqlite.error();
+    } else if (q.kind == DbKind::Postgres) {
+        ok = q.pg.apply_async(&q.edit_batch);
+        why = q.pg.error();
+    } else if (q.kind == DbKind::Mysql) {
+        ok = q.mysql.apply_async(&q.edit_batch);
+        why = q.mysql.error();
+    }
+    if (!ok) {
+        copy_utf8(q.note, sizeof(q.note), why.ptr ? why.ptr : "Could not create the table", why.ptr ? why.len : 26);
+        q.batch.release();
+        q.edit_batch = EditBatch{};
+        return false;
+    }
+    q.applying = true;
+    q.note[0] = 0;
+    return true;
+}
+
+// A created table turns the tab into its table tab, on the connection that created it.
+void Session::finish_design(uint32_t index) {
+    QueryTab& q = query(index);
+    q.applying = false;
+    const EditResult& r = edit_result_of(q);
+    q.batch.release();
+    q.edit_batch = EditBatch{};
+    tabs_[index].grid.mark_dirty();
+    if (!r.committed) {
+        if (r.cancelled) {
+            set_query_note(index, "Stopped, nothing changed");
+        } else {
+            const StrView message = first_line(StrView{r.message, static_cast<uint32_t>(strlen(r.message))});
+            copy_utf8(q.note, sizeof(q.note), message.ptr, message.len);
+        }
+        return;
+    }
+    const SqlDialect dialect = query_dialect(index);
+    const StrView name = q.design.name();
+    const StrView schema{q.schema, static_cast<uint32_t>(strlen(q.schema))};
+    copy_utf8(q.object, sizeof(q.object), name.ptr, name.len);
+    StrView keys[kMaxEditKeyColumns];
+    const uint32_t key_count = q.design.key_count();
+    for (uint32_t k = 0; k < key_count && k < kMaxEditKeyColumns; k++) {
+        keys[k] = q.design.column(q.design.key_column(k + 1)).name;
+    }
+    q.target.assign_table(dialect, schema, name, keys, key_count);
+    q.designer = false;
+    q.design_changed = false;
+    q.design.release();
+    q.preview_text = StrView{"", 0};
+    q.preview.release();
+    q.design_problem[0] = 0;
+    q.table = true;
+    q.sort_desc = false;
+    q.sort_column[0] = 0;
+    q.filter[0] = 0;
+    tabs_[index].grid.set_edits(&q.edits);
+    apply_viewports();
+    run_table(index);
+    q.created = true;
+    if (same_connection(q)) {
+        reload_schema_selecting(dialect == SqlDialect::Sqlite ? StrView{"main", 4} : schema,
+                                StrView{q.object, static_cast<uint32_t>(strlen(q.object))});
+    }
+}
+
+void Session::reload_schema_selecting(StrView schema, StrView name) {
+    if (kind_ == DbKind::None) {
+        return;
+    }
+    const bool fits = schema.len < sizeof(kept_schema_) && name.len < sizeof(kept_object_);
+    copy_utf8(kept_schema_, sizeof(kept_schema_), schema.ptr, fits ? schema.len : 0);
+    copy_utf8(kept_object_, sizeof(kept_object_), name.ptr, fits ? name.len : 0);
+    start_catalog();
 }
 
 }  // namespace rova
