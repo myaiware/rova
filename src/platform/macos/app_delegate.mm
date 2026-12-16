@@ -44,6 +44,7 @@ constexpr NSInteger kTagDiscardChanges = 26;
 constexpr NSInteger kTagShowDiagram = 27;
 constexpr NSInteger kTagExportDiagram = 28;
 constexpr NSInteger kTagNewTable = 29;
+constexpr NSInteger kTagDesignColumn = 30;
 
 NSMenuItem* add_item(NSMenu* menu, NSString* title, SEL action, NSString* key, NSEventModifierFlags mask = NSEventModifierFlagCommand,
                      id target = nil, NSInteger tag = 0) {
@@ -219,11 +220,11 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     add_item(query, @"Apply Changes", @selector(applyChanges:), @"s", NSEventModifierFlagCommand, self, kTagApplyChanges);
     add_item(query, @"Discard Changes", @selector(discardChanges:), @"", 0, self, kTagDiscardChanges);
     [query addItem:[NSMenuItem separatorItem]];
-    add_item(query, @"Add Column", @selector(addDesignColumn:), @"", 0);
-    add_item(query, @"Insert Column", @selector(insertDesignColumn:), @"", 0);
-    add_item(query, @"Delete Column", @selector(deleteDesignColumn:), @"", 0);
-    add_item(query, @"Move Column Up", @selector(moveDesignColumnUp:), @"", 0);
-    add_item(query, @"Move Column Down", @selector(moveDesignColumnDown:), @"", 0);
+    add_item(query, @"Add Column", @selector(addDesignColumn:), @"", 0, self, kTagDesignColumn);
+    add_item(query, @"Insert Column", @selector(insertDesignColumn:), @"", 0, self, kTagDesignColumn);
+    add_item(query, @"Delete Column", @selector(deleteDesignColumn:), @"", 0, self, kTagDesignColumn);
+    add_item(query, @"Move Column Up", @selector(moveDesignColumnUp:), @"", 0, self, kTagDesignColumn);
+    add_item(query, @"Move Column Down", @selector(moveDesignColumnDown:), @"", 0, self, kTagDesignColumn);
     [query addItem:[NSMenuItem separatorItem]];
     add_item(query, @"Begin Transaction", @selector(beginTransaction:), @"", 0, self, kTagBegin);
     add_item(query, @"Commit", @selector(commitTransaction:), @"", 0, self, kTagCommit);
@@ -342,6 +343,8 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
             return has_db;
         case kTagNewTable:
             return has_db && session.can_open_query_tab();
+        case kTagDesignColumn:
+            return [_view validateDesignAction:item.action];
         case kTagExportDiagram: {
             uint64_t generation = 0;
             return session.drawn_diagram(session.active(), &generation) != nullptr;
@@ -545,7 +548,28 @@ NSMenuItem* add_submenu(NSMenu* bar, NSString* title, NSMenu* submenu) {
     [_view endCellEdit:NO];
     Session& session = app().session;
     session.discard_edits(session.active());
+    [_view syncWorkspace];
     [_view wake];
+}
+
+- (void)addDesignColumn:(id)sender {
+    [_view addDesignColumn:sender];
+}
+
+- (void)insertDesignColumn:(id)sender {
+    [_view insertDesignColumn:sender];
+}
+
+- (void)deleteDesignColumn:(id)sender {
+    [_view deleteDesignColumn:sender];
+}
+
+- (void)moveDesignColumnUp:(id)sender {
+    [_view moveDesignColumnUp:sender];
+}
+
+- (void)moveDesignColumnDown:(id)sender {
+    [_view moveDesignColumnDown:sender];
 }
 
 - (void)beginTransaction:(id)sender {

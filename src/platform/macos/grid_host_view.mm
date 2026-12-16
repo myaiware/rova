@@ -406,12 +406,12 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         _nameField.frame = NSMakeRect(layout.results.x + 6, layout.results.y + 4, layout.results.w - 12,
                                       kTableBarHeightPt - 8);
         const uint32_t number = session.query_number(active);
-        if (_nameNumber != number || _nameField.hidden) {
-            const StrView name = session.design_name(active);
-            _nameField.stringValue = name.len ? [[NSString alloc] initWithBytes:name.ptr
-                                                                          length:name.len
-                                                                        encoding:NSUTF8StringEncoding] ?: @""
-                                              : @"";
+        const StrView name = session.design_name(active);
+        NSString* shown = name.len ? [[NSString alloc] initWithBytes:name.ptr length:name.len encoding:NSUTF8StringEncoding] ?: @""
+                                   : @"";
+        // Discard Changes clears the name under the field.
+        if (_nameNumber != number || _nameField.hidden || ![_nameField.stringValue isEqualToString:shown]) {
+            _nameField.stringValue = shown;
             _nameNumber = number;
         }
         _nameField.hidden = NO;
@@ -1604,23 +1604,32 @@ enum class CopyWhat : uint8_t { Cell, Row, Insert };
         return (session.is_table_tab(session.active()) || session.is_designer_tab(session.active())) &&
                item.tag == NSTextFinderActionShowFindInterface;
     }
-    const uint32_t active = session.active();
-    const bool designing = session.is_designer_tab(active) && !session.applying_edits(active);
-    const uint64_t rows = session.active_tab().store.row_count();
-    const uint64_t row = session.active_grid().cursor_row();
-    if (item.action == @selector(addDesignColumn:) || item.action == @selector(insertDesignColumn:)) {
-        return designing;
-    }
-    if (item.action == @selector(deleteDesignColumn:) || item.action == @selector(toggleDesignColumn:)) {
-        return designing && row < rows;
-    }
-    if (item.action == @selector(moveDesignColumnUp:)) {
-        return designing && row > 0 && row < rows;
-    }
-    if (item.action == @selector(moveDesignColumnDown:)) {
-        return designing && row + 1 < rows;
+    if (item.action == @selector(addDesignColumn:) || item.action == @selector(insertDesignColumn:) ||
+        item.action == @selector(deleteDesignColumn:) || item.action == @selector(toggleDesignColumn:) ||
+        item.action == @selector(moveDesignColumnUp:) || item.action == @selector(moveDesignColumnDown:)) {
+        return [self validateDesignAction:item.action];
     }
     return YES;
+}
+
+- (BOOL)validateDesignAction:(SEL)action {
+    Session& session = app().session;
+    const uint32_t active = session.active();
+    if (!session.is_designer_tab(active) || session.applying_edits(active)) {
+        return NO;
+    }
+    const uint64_t rows = session.active_tab().store.row_count();
+    const uint64_t row = session.active_grid().cursor_row();
+    if (action == @selector(addDesignColumn:) || action == @selector(insertDesignColumn:)) {
+        return YES;
+    }
+    if (action == @selector(moveDesignColumnUp:)) {
+        return row > 0 && row < rows;
+    }
+    if (action == @selector(moveDesignColumnDown:)) {
+        return row + 1 < rows;
+    }
+    return row < rows;
 }
 
 // Edit > Find gives the filter field of a table tab the keyboard; the editor handles it in a query tab.

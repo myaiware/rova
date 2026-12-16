@@ -20,4 +20,11 @@
 - (void)endCellEdit:(BOOL)commit;
 // Gives the table name field of the active designer tab the keyboard.
 - (void)focusDesignName;
+// The column commands of a designer tab, at the cursor row.
+- (BOOL)validateDesignAction:(SEL)action;
+- (void)addDesignColumn:(id)sender;
+- (void)insertDesignColumn:(id)sender;
+- (void)deleteDesignColumn:(id)sender;
+- (void)moveDesignColumnUp:(id)sender;
+- (void)moveDesignColumnDown:(id)sender;
 @end
