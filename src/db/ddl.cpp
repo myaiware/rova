@@ -295,6 +295,8 @@ bool check_fragments(SqlDialect dialect, StrView sql, const Fragment* f, uint32_
     SqlToken t{};
     uint32_t fi = 0;
     int depth = 0;
+    // PostgreSQL arrays (ARRAY[1, 2], int[]); SQLite lexes [x] as a name.
+    const bool brackets = dialect == SqlDialect::Postgres;
     while (lexer.next(&t)) {
         while (fi < n && f[fi].end <= t.begin) {
             if (depth != 0) {
@@ -318,11 +320,15 @@ bool check_fragments(SqlDialect dialect, StrView sql, const Fragment* f, uint32_
         if (t.kind == SqlTokenKind::Semicolon) {
             return fail(fi, "has a type with a semicolon", "has a default with a semicolon");
         }
-        if (t.kind == SqlTokenKind::Symbol && sql.ptr[t.begin] == '(') {
+        if (t.kind != SqlTokenKind::Symbol) {
+            continue;
+        }
+        const char c = sql.ptr[t.begin];
+        if (c == '(' || (brackets && c == '[')) {
             ++depth;
-        } else if (t.kind == SqlTokenKind::Symbol && sql.ptr[t.begin] == ')' && --depth < 0) {
+        } else if ((c == ')' || (brackets && c == ']')) && --depth < 0) {
             return fail(fi, "has a type with unbalanced parentheses", "has a default with unbalanced parentheses");
-        } else if (t.kind == SqlTokenKind::Symbol && sql.ptr[t.begin] == ',' && depth == 0) {
+        } else if (c == ',' && depth == 0) {
             // It would end the column definition and start another.
             return fail(fi, "has a type with a comma outside parentheses",
                         "has a default with a comma outside parentheses");

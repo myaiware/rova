@@ -3703,6 +3703,10 @@ static void test_ddl() {
         {SqlDialect::Mysql, DesignText::Type, "enum('a', 'b')", nullptr},
         {SqlDialect::Postgres, DesignText::Default, "'a,b'", nullptr},
         {SqlDialect::Sqlite, DesignText::Default, "(1, 2)", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "ARRAY[1, 2]", nullptr},
+        {SqlDialect::Postgres, DesignText::Type, "int[]", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "ARRAY[1, 2", "Column v has a default with unbalanced parentheses"},
+        {SqlDialect::Postgres, DesignText::Default, "1], [2", "Column v has a default with unbalanced parentheses"},
     };
     for (const Fragment& f : fragments) {
         CHECK(d.reset(design_id_type(f.dialect), false) && d.set_name(sv("t")));
@@ -3787,6 +3791,10 @@ struct DesignLive {
     // Switches the session to the other way of escaping strings, and back; null when the engine has one.
     const char* escape_on;
     const char* escape_off;
+    // A type and a default with commas that stay inside the column, and the default's value as text.
+    const char* list_type;
+    const char* list_default;
+    const char* list_want;
 };
 
 template <class Session>
@@ -3811,14 +3819,16 @@ static void design_live(Session& s, Session& other, const DesignLive& live, StrV
     char t2[64];
     char t3[64];
     char t4[64];
+    char t5[64];
     const int pid = static_cast<int>(getpid());
     std::snprintf(t1, sizeof t1, "rova_design_%d", pid);
     std::snprintf(t2, sizeof t2, "rova_design_%d_bad", pid);
     std::snprintf(t3, sizeof t3, "rova_design_%d_undo", pid);
     std::snprintf(t4, sizeof t4, "rova_design_%d_esc", pid);
+    std::snprintf(t5, sizeof t5, "rova_design_%d_list", pid);
     char sql[1024];
     TableStore st;
-    const char* const tables[] = {t1, t2, t3, t4};
+    const char* const tables[] = {t1, t2, t3, t4, t5};
     for (const char* t : tables) {
         char q[160];
         uint32_t qlen = 0;
@@ -3891,6 +3901,19 @@ static void design_live(Session& s, Session& other, const DesignLive& live, StrV
         CHECK(session_run(s, live.escape_off, &st) && st.load_state() == LoadState::Done);
     }
 
+    CHECK(d.reset(design_id_type(live.dialect), false) && d.set_name(sv(t5)));
+    CHECK(d.insert_column(1, sv(live.list_type)) && d.set_text(1, DesignText::Name, sv("v")) &&
+          d.set_text(1, DesignText::Default, sv(live.list_default)));
+    CHECK(build_create_table(live.dialect, schema, d, arena, &batch, problem, sizeof problem));
+    CHECK(apply_wait(s, batch) && s.edit_result().committed);
+    char q5[160];
+    uint32_t q5len = 0;
+    CHECK(quote_identifier(live.dialect, sv(t5), q5, sizeof q5, &q5len));
+    std::snprintf(sql, sizeof sql, "INSERT INTO %s (id) VALUES (1)", q5);
+    CHECK(session_run(other, sql, &st) && st.load_state() == LoadState::Done);
+    std::snprintf(sql, sizeof sql, "SELECT v FROM %s", q5);
+    CHECK(session_run(other, sql, &st) && st.row_count() == 1 && text_is(st, 0, 0, live.list_want));
+
     for (const char* t : tables) {
         char q[160];
         uint32_t qlen = 0;
@@ -3915,7 +3938,7 @@ static void test_design_sqlite() {
     SqliteSession other;
     CHECK(s.open(path) && other.open(path));
     const DesignLive live = {SqlDialect::Sqlite, "TEXT", "SELECT count(*) FROM sqlite_master WHERE name = '%s'",
-                             nullptr, nullptr, nullptr};
+                             nullptr, nullptr, nullptr, "NUMERIC(10, 2)", "(max(1, 3))", "3"};
     design_live(s, other, live, sv(""));
     s.close();
     other.close();
@@ -3936,7 +3959,7 @@ static void test_design_pg() {
         "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'public' AND c.relname = '%s'",
         "SELECT col_description(('public.' || quote_ident('%s'))::regclass, 1)", "SET standard_conforming_strings = off",
-        "RESET standard_conforming_strings"};
+        "RESET standard_conforming_strings", "int[]", "ARRAY[1, 2]", "{1,2}"};
     design_live(s, other, live, sv("public"));
     s.close();
     other.close();
@@ -3964,7 +3987,8 @@ static void test_design_mysql() {
         "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '%s'",
         "SELECT COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
         "AND TABLE_NAME = '%s' AND COLUMN_NAME = 'id'",
-        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", "SET SESSION sql_mode = DEFAULT"};
+        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')", "SET SESSION sql_mode = DEFAULT",
+        "enum('a', 'b')", "'b'", "b"};
     design_live(s, other, live, sv(database));
     s.close();
     other.close();
