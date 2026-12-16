@@ -322,6 +322,10 @@ bool check_fragments(SqlDialect dialect, StrView sql, const Fragment* f, uint32_
             ++depth;
         } else if (t.kind == SqlTokenKind::Symbol && sql.ptr[t.begin] == ')' && --depth < 0) {
             return fail(fi, "has a type with unbalanced parentheses", "has a default with unbalanced parentheses");
+        } else if (t.kind == SqlTokenKind::Symbol && sql.ptr[t.begin] == ',' && depth == 0) {
+            // It would end the column definition and start another.
+            return fail(fi, "has a type with a comma outside parentheses",
+                        "has a default with a comma outside parentheses");
         }
     }
     if (fi < n && depth != 0) {

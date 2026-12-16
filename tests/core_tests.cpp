@@ -3697,6 +3697,12 @@ static void test_ddl() {
         {SqlDialect::Mysql, DesignText::Default, "(uuid())", nullptr},
         {SqlDialect::Postgres, DesignText::Type, "numeric(10, 2)", nullptr},
         {SqlDialect::Sqlite, DesignText::Type, "[weird type", "Column v has a type with an unclosed quote"},
+        {SqlDialect::Postgres, DesignText::Type, "int, other int", "Column v has a type with a comma outside parentheses"},
+        {SqlDialect::Sqlite, DesignText::Type, "int,x", "Column v has a type with a comma outside parentheses"},
+        {SqlDialect::Mysql, DesignText::Default, "1, x int", "Column v has a default with a comma outside parentheses"},
+        {SqlDialect::Mysql, DesignText::Type, "enum('a', 'b')", nullptr},
+        {SqlDialect::Postgres, DesignText::Default, "'a,b'", nullptr},
+        {SqlDialect::Sqlite, DesignText::Default, "(1, 2)", nullptr},
     };
     for (const Fragment& f : fragments) {
         CHECK(d.reset(design_id_type(f.dialect), false) && d.set_name(sv("t")));

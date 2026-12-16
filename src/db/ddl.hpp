@@ -21,8 +21,8 @@ StrView design_column_type(SqlDialect dialect);
 bool design_has_comments(SqlDialect dialect);
 
 // CREATE TABLE, and on PostgreSQL a COMMENT ON per comment, as a schema-change batch written into arena after
-// resetting it. Each typed type and default must be one piece of SQL: no semicolon, no comment, no open quote and
-// balanced parentheses. False with the first problem in `problem`.
+// resetting it. Each typed type and default must be one piece of SQL: no semicolon, no comment, no open quote, no
+// comma outside parentheses and balanced parentheses. False with the first problem in `problem`.
 bool build_create_table(SqlDialect dialect, StrView schema, const TableDesign& design, Arena& arena, EditBatch* out,
                         char* problem, uint32_t problem_cap);
 
